@@ -1,0 +1,48 @@
+services:
+  mc-mcp:
+    build: .
+    container_name: mc-mcp
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://mcmcp:${DB_PASSWORD}@mc-mcp-db:5432/mcmcp
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN}
+      DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: 8080
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      VINEFLOWER_XMX: ${VINEFLOWER_XMX:-4G}
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-2}
+      RUST_LOG: ${RUST_LOG:-info,mc_mcp=info}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - mc_mcp_cache:/data
+    depends_on:
+      mc-mcp-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  mc-mcp-db:
+    image: postgres:18-alpine
+    container_name: mc-mcp-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mcmcp
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: mcmcp
+    volumes:
+      - mc_mcp_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mcmcp -d mcmcp"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mc_mcp_cache:
+  mc_mcp_pgdata:

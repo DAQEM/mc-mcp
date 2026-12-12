@@ -1,0 +1,51 @@
+[package]
+name = "mc-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mc-mcp"
+path = "src/main.rs"
+
+[dependencies]
+mc-mcp-core = { path = "../mc-mcp-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+hex.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+sqlx.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+reqwest.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+clap.workspace = true
+notify.workspace = true
+notify-debouncer-mini.workspace = true
+subtle.workspace = true
+rand.workspace = true
+futures.workspace = true
+tokio-stream.workspace = true
+urlencoding.workspace = true
+walkdir.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile = "3.19"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
