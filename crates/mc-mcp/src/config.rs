@@ -1,11 +1,25 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
+pub struct OidcConfig {
+    pub issuer_url: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub scopes: String,
+    pub provider_name: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ServeConfig {
     pub database_url: String,
-    pub admin_api_token: String,
+    pub admin_api_token: Option<String>,
+    pub public_url: Option<String>,
+    pub oidc: Option<OidcConfig>,
+    pub session_ttl_hours: i64,
+    pub cookie_secure: Option<bool>,
     pub data_dir: PathBuf,
     pub host: String,
     pub port: u16,
@@ -19,8 +33,23 @@ impl ServeConfig {
     pub fn from_env() -> Result<Self> {
         let database_url = std::env::var("DATABASE_URL")
             .context("DATABASE_URL environment variable is required")?;
-        let admin_api_token = std::env::var("ADMIN_API_TOKEN")
-            .context("ADMIN_API_TOKEN environment variable is required")?;
+        let admin_api_token = non_empty_env("ADMIN_API_TOKEN");
+        let public_url = non_empty_env("PUBLIC_URL");
+        let oidc = OidcConfig::from_env()?;
+
+        if admin_api_token.is_none() && oidc.is_none() {
+            bail!(
+                "Either ADMIN_API_TOKEN or OIDC_ISSUER_URL (+ OIDC_CLIENT_ID) must be configured"
+            );
+        }
+
+        let session_ttl_hours = std::env::var("SESSION_TTL_HOURS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(168)
+            .max(1);
+        let cookie_secure = parse_opt_bool_env("COOKIE_SECURE");
+
         let data_dir = PathBuf::from(
             std::env::var("DATA_DIR").unwrap_or_else(|_| "/data".to_string()),
         );
@@ -42,6 +71,10 @@ impl ServeConfig {
         Ok(Self {
             database_url,
             admin_api_token,
+            public_url,
+            oidc,
+            session_ttl_hours,
+            cookie_secure,
             data_dir,
             host,
             port,
@@ -50,6 +83,51 @@ impl ServeConfig {
             vineflower_xmx,
             max_concurrent_jobs,
         })
+    }
+}
+
+impl OidcConfig {
+    pub fn from_env() -> Result<Option<Self>> {
+        let Some(issuer_url) = non_empty_env("OIDC_ISSUER_URL") else {
+            return Ok(None);
+        };
+        let client_id = non_empty_env("OIDC_CLIENT_ID")
+            .context("OIDC_CLIENT_ID is required when OIDC_ISSUER_URL is set")?;
+        let client_secret = non_empty_env("OIDC_CLIENT_SECRET");
+        let redirect_uri = non_empty_env("OIDC_REDIRECT_URI");
+        let scopes = non_empty_env("OIDC_SCOPES")
+            .unwrap_or_else(|| "openid profile email".to_string());
+        let provider_name = non_empty_env("OIDC_PROVIDER_NAME").unwrap_or_else(|| {
+            if issuer_url.to_ascii_lowercase().contains("authentik") {
+                "Authentik".to_string()
+            } else {
+                "OIDC".to_string()
+            }
+        });
+
+        Ok(Some(Self {
+            issuer_url,
+            client_id,
+            client_secret,
+            redirect_uri,
+            scopes,
+            provider_name,
+        }))
+    }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_opt_bool_env(name: &str) -> Option<bool> {
+    match non_empty_env(name)?.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 

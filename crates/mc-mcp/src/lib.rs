@@ -4,5 +4,6 @@ pub mod config;
 pub mod db;
 pub mod engine;
 pub mod mcp;
+pub mod oidc;
 pub mod watch;
 pub mod workers;

@@ -94,6 +94,7 @@ pub async fn verify_token(
         is_admin: false,
         token_name: row.name,
         scopes,
+        user: None,
     }))
 }
 

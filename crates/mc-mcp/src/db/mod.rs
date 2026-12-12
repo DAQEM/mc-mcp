@@ -3,6 +3,7 @@ pub mod profiles;
 pub mod search;
 pub mod sources;
 pub mod tokens;
+pub mod users;
 
 use anyhow::{Context, Result};
 use sqlx::{PgPool, postgres::PgPoolOptions};

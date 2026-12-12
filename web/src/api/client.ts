@@ -35,7 +35,7 @@ async function apiFetch<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const resp = await fetch(path, { ...init, headers });
+  const resp = await fetch(path, { ...init, headers, credentials: 'same-origin' });
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`;
     try {
@@ -273,6 +273,30 @@ export interface JobRecord {
   finished_at: string | null;
 }
 
+export interface AuthConfig {
+  oidc_enabled: boolean;
+  oidc_provider_name: string | null;
+  token_login_enabled: boolean;
+}
+
+export interface AuthUser {
+  id: number;
+  name: string;
+  email: string | null;
+  preferred_username: string | null;
+  avatar_url: string | null;
+  is_admin: boolean;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  auth_method?: 'oidc' | 'token';
+  is_admin?: boolean;
+  token_name?: string;
+  scopes?: string[];
+  user?: AuthUser | null;
+}
+
 export interface ApiTokenRecord {
   id: number;
   name: string;
@@ -284,6 +308,12 @@ export interface ApiTokenRecord {
 }
 
 export const api = {
+  // Auth & OIDC
+  getAuthConfig: () => apiFetch<AuthConfig>('/api/auth/config'),
+  getAuthMe: (tokenOverride?: string) =>
+    apiFetch<AuthMeResponse>('/api/auth/me', {}, tokenOverride),
+  logout: () => apiFetch<void>('/api/auth/logout', { method: 'POST' }),
+
   // Profiles
   listProfiles: (tokenOverride?: string) =>
     apiFetch<{ profiles: Profile[] }>('/api/profiles', {}, tokenOverride),
@@ -421,8 +451,10 @@ export function subscribeJobStream(
   onJobUpdate: (job: JobRecord) => void,
 ): () => void {
   const token = getStoredToken();
-  if (!token) return () => {};
-  const es = new EventSource(`/api/jobs/stream?token=${encodeURIComponent(token)}`);
+  const streamUrl = token
+    ? `/api/jobs/stream?token=${encodeURIComponent(token)}`
+    : '/api/jobs/stream';
+  const es = new EventSource(streamUrl);
   es.addEventListener('snapshot', (ev) => {
     try {
       const jobs = JSON.parse((ev as MessageEvent<string>).data) as JobRecord[];

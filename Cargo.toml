@@ -46,5 +46,8 @@ rand = "0.9"
 futures = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 urlencoding = "2.1"
+url = "2.5"
+base64 = "0.22"
+ring = "0.17"
 walkdir = "2.5"
 regex = "1.11"

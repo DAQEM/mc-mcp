@@ -1,4 +1,5 @@
-use crate::db::tokens;
+use crate::db::{tokens, users::{self, UserRecord}};
+use crate::oidc::OidcClient;
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
@@ -9,10 +10,17 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
+pub const SESSION_COOKIE_NAME: &str = "mc_mcp_session";
+pub const OIDC_STATE_COOKIE_NAME: &str = "mc_mcp_oidc_state";
+
 #[derive(Clone)]
 pub struct AuthState {
     pub pool: PgPool,
-    pub admin_api_token: String,
+    pub admin_api_token: Option<String>,
+    pub public_url: Option<String>,
+    pub oidc: Option<OidcClient>,
+    pub session_ttl_hours: i64,
+    pub cookie_secure: Option<bool>,
     pub allowed_hosts: Vec<String>,
     pub allowed_origins: Vec<String>,
 }
@@ -22,6 +30,7 @@ pub struct AuthenticatedPrincipal {
     pub is_admin: bool,
     pub token_name: String,
     pub scopes: Vec<String>,
+    pub user: Option<UserRecord>,
 }
 
 impl AuthenticatedPrincipal {
@@ -53,46 +62,102 @@ pub async fn host_origin_guard(
     next.run(req).await
 }
 
+/// Resolves an authenticated principal from a Bearer token (or `?token=...`) or, when permitted,
+/// an HttpOnly OIDC session cookie.
+pub async fn resolve_principal(
+    auth: &AuthState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    required_scope: &str,
+    allow_session_cookie: bool,
+) -> Result<Option<AuthenticatedPrincipal>, Response> {
+    if let Some(raw_token) = extract_bearer_token_parts(headers, query) {
+        if let Some(admin_tok) = auth.admin_api_token.as_deref()
+            && !admin_tok.is_empty()
+            && constant_time_eq_str(&raw_token, admin_tok)
+        {
+            return Ok(Some(AuthenticatedPrincipal {
+                is_admin: true,
+                token_name: "admin".to_string(),
+                scopes: vec!["mcp".into(), "api".into(), "sync".into()],
+                user: None,
+            }));
+        }
+
+        return match tokens::verify_token(&auth.pool, &raw_token, required_scope).await {
+            Ok(Some(principal)) => Ok(Some(principal)),
+            Ok(None) => Ok(None),
+            Err(err) => {
+                tracing::error!(error = %err, "database error verifying API token");
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Authentication backend error",
+                )
+                    .into_response())
+            }
+        };
+    }
+
+    if allow_session_cookie
+        && let Some(session_token) = extract_cookie(headers, SESSION_COOKIE_NAME)
+    {
+        return match users::verify_session(&auth.pool, &session_token).await {
+            Ok(Some(user)) => {
+                let label = user
+                    .email
+                    .as_deref()
+                    .unwrap_or(&user.name)
+                    .to_string();
+                Ok(Some(AuthenticatedPrincipal {
+                    is_admin: user.is_admin,
+                    token_name: format!("oidc:{label}"),
+                    scopes: vec!["mcp".into(), "api".into(), "sync".into()],
+                    user: Some(user),
+                }))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                tracing::error!(error = %err, "database error verifying user session");
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Authentication backend error",
+                )
+                    .into_response())
+            }
+        };
+    }
+
+    Ok(None)
+}
+
 /// Requires `Authorization: Bearer <token>` (or `?token=<token>` for SSE EventSource clients)
-/// and checks the required scope (`"mcp"`, `"api"`, or `"sync"`).
-pub async fn require_bearer_scope(
+/// or an OIDC session cookie (when `allow_session_cookie` is true) and checks the required scope.
+pub async fn require_auth_scope(
     auth: &AuthState,
     req: &mut Request,
     required_scope: &str,
+    allow_session_cookie: bool,
 ) -> Result<(), Response> {
-    let raw_token = extract_bearer_token(req).ok_or_else(|| {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            "Unauthorized: missing Bearer token",
-        )
-            .into_response()
-    })?;
+    let principal = resolve_principal(
+        auth,
+        req.headers(),
+        req.uri().query(),
+        required_scope,
+        allow_session_cookie,
+    )
+    .await?;
 
-    if constant_time_eq_str(&raw_token, &auth.admin_api_token) {
-        req.extensions_mut().insert(AuthenticatedPrincipal {
-            is_admin: true,
-            token_name: "admin".to_string(),
-            scopes: vec!["mcp".into(), "api".into(), "sync".into()],
-        });
-        return Ok(());
-    }
-
-    match tokens::verify_token(&auth.pool, &raw_token, required_scope).await {
-        Ok(Some(principal)) => {
-            req.extensions_mut().insert(principal);
+    match principal {
+        Some(p) => {
+            req.extensions_mut().insert(p);
             Ok(())
         }
-        Ok(None) => Err((
+        None => Err((
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
-            "Unauthorized: invalid or insufficient token scope",
+            "Unauthorized: invalid or missing credentials",
         )
             .into_response()),
-        Err(err) => {
-            tracing::error!(error = %err, "database error verifying API token");
-            Err((StatusCode::INTERNAL_SERVER_ERROR, "Authentication backend error").into_response())
-        }
     }
 }
 
@@ -101,7 +166,7 @@ pub async fn require_api_auth(
     mut req: Request,
     next: Next,
 ) -> Response {
-    if let Err(resp) = require_bearer_scope(&auth, &mut req, "api").await {
+    if let Err(resp) = require_auth_scope(&auth, &mut req, "api", true).await {
         return resp;
     }
     next.run(req).await
@@ -112,7 +177,7 @@ pub async fn require_sync_auth(
     mut req: Request,
     next: Next,
 ) -> Response {
-    if let Err(resp) = require_bearer_scope(&auth, &mut req, "sync").await {
+    if let Err(resp) = require_auth_scope(&auth, &mut req, "sync", false).await {
         return resp;
     }
     next.run(req).await
@@ -123,7 +188,7 @@ pub async fn require_mcp_auth(
     mut req: Request,
     next: Next,
 ) -> Response {
-    if let Err(resp) = require_bearer_scope(&auth, &mut req, "mcp").await {
+    if let Err(resp) = require_auth_scope(&auth, &mut req, "mcp", false).await {
         return resp;
     }
     next.run(req).await
@@ -138,9 +203,28 @@ pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
     bool::from(ab.ct_eq(bb))
 }
 
-fn extract_bearer_token(req: &Request) -> Option<String> {
-    if let Some(val) = req
-        .headers()
+pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == name
+            {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_bearer_token_parts(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    if let Some(val) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
@@ -155,7 +239,7 @@ fn extract_bearer_token(req: &Request) -> Option<String> {
         }
     }
     // Support EventSource SSE stream query token fallback (?token=...)
-    if let Some(query) = req.uri().query() {
+    if let Some(query) = query {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=')
                 && k == "token"
@@ -171,6 +255,16 @@ fn extract_bearer_token(req: &Request) -> Option<String> {
     None
 }
 
+pub fn is_allowed_host(raw_host: &str, allowed_hosts: &[String]) -> bool {
+    if allowed_hosts.is_empty() || allowed_hosts.iter().any(|h| h == "*") {
+        return true;
+    }
+    let hostname = extract_hostname(raw_host);
+    allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&hostname))
+}
+
 pub fn validate_host_header(headers: &HeaderMap, allowed_hosts: &[String]) -> bool {
     if allowed_hosts.is_empty() || allowed_hosts.iter().any(|h| h == "*") {
         return true;
@@ -178,10 +272,7 @@ pub fn validate_host_header(headers: &HeaderMap, allowed_hosts: &[String]) -> bo
     let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let hostname = extract_hostname(raw_host);
-    allowed_hosts
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(&hostname))
+    is_allowed_host(raw_host, allowed_hosts)
 }
 
 pub fn validate_origin_header(
@@ -210,7 +301,9 @@ pub fn validate_origin_header(
     {
         let origin_host = extract_hostname(after_scheme);
         if allowed_hosts.is_empty()
-            || allowed_hosts.iter().any(|h| h == "*" || h.eq_ignore_ascii_case(&origin_host))
+            || allowed_hosts
+                .iter()
+                .any(|h| h == "*" || h.eq_ignore_ascii_case(&origin_host))
         {
             return true;
         }
@@ -282,5 +375,19 @@ mod tests {
             HeaderValue::from_static("https://evil.attacker.com"),
         );
         assert!(!validate_origin_header(&bad, &allowed_hosts, &allowed_origins));
+    }
+
+    #[test]
+    fn cookie_extraction_handles_multiple_cookies() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("foo=bar; mc_mcp_session=secret-123; theme=dark"),
+        );
+        assert_eq!(
+            extract_cookie(&headers, SESSION_COOKIE_NAME).as_deref(),
+            Some("secret-123")
+        );
+        assert_eq!(extract_cookie(&headers, "missing"), None);
     }
 }
