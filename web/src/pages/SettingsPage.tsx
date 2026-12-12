@@ -1,14 +1,17 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Plus, Trash2, Key, Copy, Check } from 'lucide-react';
-import { api, type JobRecord } from '../api/client';
+import { Plus, Trash2, Key, Copy, Check, Shield } from 'lucide-react';
+import { api, type AuthMeResponse, type JobRecord } from '../api/client';
 import { StatusBadge } from './ProfilesPage';
+import { UserAvatar } from '../components/UserAvatar';
 
 interface SettingsPageProps {
   jobs: JobRecord[];
+  authMe?: AuthMeResponse;
+  oidcProviderName?: string;
 }
 
-export function SettingsPage({ jobs }: SettingsPageProps) {
+export function SettingsPage({ jobs, authMe, oidcProviderName = 'OIDC' }: SettingsPageProps) {
   const qc = useQueryClient();
 
   // Repository form
@@ -71,8 +74,58 @@ export function SettingsPage({ jobs }: SettingsPageProps) {
     setScopes((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
   };
 
+  const currentUser = authMe?.user ?? null;
+
   return (
     <div className="p-5 max-w-6xl mx-auto space-y-8">
+      {/* Signed-in Account (OIDC) */}
+      {currentUser && (
+        <section className="space-y-3">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            Account
+          </h2>
+          <div className="border border-zinc-800 bg-zinc-900/40 p-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <UserAvatar
+                name={currentUser.name}
+                avatarUrl={currentUser.avatar_url}
+                size="lg"
+              />
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm font-semibold text-zinc-100 truncate">
+                    {currentUser.name}
+                  </span>
+                  {currentUser.is_admin && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono uppercase tracking-wider border border-emerald-500/40 bg-emerald-950/40 text-emerald-300">
+                      <Shield className="w-2.5 h-2.5" />
+                      Admin
+                    </span>
+                  )}
+                  <span className="px-1.5 py-0.5 text-[10px] font-mono border border-zinc-700 bg-zinc-900 text-zinc-400">
+                    {oidcProviderName}
+                  </span>
+                </div>
+                {currentUser.email && (
+                  <p className="text-xs font-mono text-zinc-400 truncate">
+                    {currentUser.email}
+                  </p>
+                )}
+                {currentUser.preferred_username &&
+                  currentUser.preferred_username !== currentUser.name && (
+                    <p className="text-[11px] font-mono text-zinc-500 truncate">
+                      @{currentUser.preferred_username}
+                    </p>
+                  )}
+              </div>
+            </div>
+            <p className="text-[11px] text-zinc-500 max-w-xs">
+              Signed in with full admin privileges. Create scoped API &amp; MCP tokens below for your agents and CLI watcher.
+            </p>
+          </div>
+        </section>
+      )}
+
       {/* Maven Repositories */}
       <section className="space-y-3">
         <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -265,7 +318,7 @@ export function SettingsPage({ jobs }: SettingsPageProps) {
               {(tokensQuery.data?.tokens.length ?? 0) === 0 && (
                 <tr>
                   <td colSpan={6} className="py-6 text-center font-sans text-zinc-500">
-                    No scoped tokens created yet. Using bootstrap ADMIN_API_TOKEN.
+                    No scoped tokens created yet. Generate a token above for your MCP agents or watcher CLI.
                   </td>
                 </tr>
               )}

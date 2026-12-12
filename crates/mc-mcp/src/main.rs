@@ -7,6 +7,7 @@ use mc_mcp::{
     config::ServeConfig,
     db::{self, jobs::JobEventBus},
     mcp,
+    oidc::OidcClient,
     workers::WorkerPool,
 };
 use std::net::SocketAddr;
@@ -92,9 +93,25 @@ async fn run_serve() -> Result<()> {
         cfg.max_concurrent_jobs,
     )?;
 
+    let oidc_client = match cfg.oidc.clone() {
+        Some(oidc_cfg) => {
+            tracing::info!(
+                provider = %oidc_cfg.provider_name,
+                issuer = %oidc_cfg.issuer_url,
+                "OIDC authentication enabled"
+            );
+            Some(OidcClient::new(oidc_cfg)?)
+        }
+        None => None,
+    };
+
     let auth_state = Arc::new(AuthState {
         pool: pool.clone(),
         admin_api_token: cfg.admin_api_token.clone(),
+        public_url: cfg.public_url.clone(),
+        oidc: oidc_client,
+        session_ttl_hours: cfg.session_ttl_hours,
+        cookie_secure: cfg.cookie_secure,
         allowed_hosts: cfg.allowed_hosts.clone(),
         allowed_origins: cfg.allowed_origins.clone(),
     });

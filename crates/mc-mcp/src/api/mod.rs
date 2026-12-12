@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod explorer;
 pub mod jobs;
 pub mod maven;
@@ -6,7 +7,7 @@ pub mod profiles;
 pub mod tokens;
 pub mod workspace;
 
-use crate::auth::{self, AuthState};
+use crate::auth::{self as auth_mw, AuthState};
 use crate::db::jobs::JobEventBus;
 use crate::workers::WorkerPool;
 use axum::{
@@ -157,7 +158,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/tokens/{id}", delete(tokens::revoke_token))
         .layer(middleware::from_fn_with_state(
             auth_state.clone(),
-            auth::require_api_auth,
+            auth_mw::require_api_auth,
         ));
 
     // Workspace sync routes accept tokens with "sync" scope (or admin token)
@@ -172,15 +173,24 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         .layer(middleware::from_fn_with_state(
             auth_state.clone(),
-            auth::require_sync_auth,
+            auth_mw::require_sync_auth,
         ));
 
+    // Public auth & OIDC routes (still protected by host_origin_guard)
+    let auth_routes = Router::new()
+        .route("/auth/config", get(auth::get_auth_config))
+        .route("/auth/me", get(auth::get_me))
+        .route("/auth/oidc/login", get(auth::oidc_login))
+        .route("/auth/oidc/callback", get(auth::oidc_callback))
+        .route("/auth/logout", post(auth::logout));
+
     Router::new()
+        .merge(auth_routes)
         .merge(api_routes)
         .merge(workspace_routes)
         .layer(middleware::from_fn_with_state(
             auth_state,
-            auth::host_origin_guard,
+            auth_mw::host_origin_guard,
         ))
         .with_state(state)
 }

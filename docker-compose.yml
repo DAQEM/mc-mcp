@@ -5,7 +5,16 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://mcmcp:${DB_PASSWORD}@mc-mcp-db:5432/mcmcp
-      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
+      OIDC_SCOPES: ${OIDC_SCOPES:-openid profile email}
+      OIDC_PROVIDER_NAME: ${OIDC_PROVIDER_NAME:-}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-168}
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
       DATA_DIR: /data
       HOST: 0.0.0.0
       PORT: 8080
