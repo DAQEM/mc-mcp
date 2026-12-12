@@ -25,6 +25,12 @@ impl JobEventBus {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct JobWithPayload {
+    pub job: JobRecord,
+    pub payload: serde_json::Value,
+}
+
 #[derive(Debug, FromRow)]
 struct JobRow {
     id: Uuid,
@@ -33,6 +39,20 @@ struct JobRow {
     status: String,
     progress_pct: i16,
     message: String,
+    created_at: DateTime<Utc>,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, FromRow)]
+struct JobPayloadRow {
+    id: Uuid,
+    job_type: String,
+    target_label: String,
+    status: String,
+    progress_pct: i16,
+    message: String,
+    payload: serde_json::Value,
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
@@ -54,6 +74,25 @@ impl From<JobRow> for JobRecord {
     }
 }
 
+impl From<JobPayloadRow> for JobWithPayload {
+    fn from(r: JobPayloadRow) -> Self {
+        Self {
+            job: JobRecord {
+                id: r.id,
+                job_type: r.job_type,
+                target_label: r.target_label,
+                status: r.status,
+                progress_pct: r.progress_pct,
+                message: r.message,
+                created_at: r.created_at,
+                started_at: r.started_at,
+                finished_at: r.finished_at,
+            },
+            payload: r.payload,
+        }
+    }
+}
+
 pub async fn create_job(
     pool: &PgPool,
     bus: &JobEventBus,
@@ -61,11 +100,30 @@ pub async fn create_job(
     target_label: &str,
     message: &str,
 ) -> Result<JobRecord> {
+    create_job_with_payload(
+        pool,
+        bus,
+        job_type,
+        target_label,
+        message,
+        &serde_json::json!({}),
+    )
+    .await
+}
+
+pub async fn create_job_with_payload(
+    pool: &PgPool,
+    bus: &JobEventBus,
+    job_type: &str,
+    target_label: &str,
+    message: &str,
+    payload: &serde_json::Value,
+) -> Result<JobRecord> {
     let id = Uuid::new_v4();
     let row = sqlx::query_as::<_, JobRow>(
         r#"
-        INSERT INTO jobs (id, job_type, target_label, status, progress_pct, message)
-        VALUES ($1, $2, $3, 'queued', 0, $4)
+        INSERT INTO jobs (id, job_type, target_label, status, progress_pct, message, payload)
+        VALUES ($1, $2, $3, 'queued', 0, $4, $5)
         RETURNING id, job_type, target_label, status, progress_pct, message, created_at, started_at, finished_at
         "#,
     )
@@ -73,6 +131,7 @@ pub async fn create_job(
     .bind(job_type)
     .bind(target_label)
     .bind(message)
+    .bind(payload)
     .fetch_one(pool)
     .await?;
     let rec: JobRecord = row.into();
@@ -80,6 +139,8 @@ pub async fn create_job(
     Ok(rec)
 }
 
+/// Updates job status/progress unless the job has already been cancelled (to prevent in-flight
+/// tasks from overwriting a `cancelled` state during abort).
 pub async fn update_job_progress(
     pool: &PgPool,
     bus: &JobEventBus,
@@ -87,7 +148,7 @@ pub async fn update_job_progress(
     status: &str,
     progress_pct: i16,
     message: &str,
-) -> Result<JobRecord> {
+) -> Result<Option<JobRecord>> {
     let row = sqlx::query_as::<_, JobRow>(
         r#"
         UPDATE jobs
@@ -95,8 +156,9 @@ pub async fn update_job_progress(
             progress_pct = $3,
             message = $4,
             started_at = CASE WHEN $2 = 'running' AND started_at IS NULL THEN NOW() ELSE started_at END,
-            finished_at = CASE WHEN $2 IN ('succeeded', 'failed') THEN NOW() ELSE finished_at END
+            finished_at = CASE WHEN $2 IN ('succeeded', 'failed', 'cancelled') THEN NOW() ELSE finished_at END
         WHERE id = $1
+          AND (status <> 'cancelled' OR $2 = 'cancelled')
         RETURNING id, job_type, target_label, status, progress_pct, message, created_at, started_at, finished_at
         "#,
     )
@@ -104,10 +166,67 @@ pub async fn update_job_progress(
     .bind(status)
     .bind(progress_pct)
     .bind(message)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
-    let rec: JobRecord = row.into();
-    bus.publish(rec.clone());
+    let rec: Option<JobRecord> = row.map(Into::into);
+    if let Some(ref r) = rec {
+        bus.publish(r.clone());
+    }
+    Ok(rec)
+}
+
+pub async fn mark_job_cancelled(
+    pool: &PgPool,
+    bus: &JobEventBus,
+    id: Uuid,
+    message: &str,
+) -> Result<Option<JobRecord>> {
+    let row = sqlx::query_as::<_, JobRow>(
+        r#"
+        UPDATE jobs
+        SET status = 'cancelled',
+            message = $2,
+            finished_at = NOW()
+        WHERE id = $1 AND status IN ('queued', 'running')
+        RETURNING id, job_type, target_label, status, progress_pct, message, created_at, started_at, finished_at
+        "#,
+    )
+    .bind(id)
+    .bind(message)
+    .fetch_optional(pool)
+    .await?;
+    let rec: Option<JobRecord> = row.map(Into::into);
+    if let Some(ref r) = rec {
+        bus.publish(r.clone());
+    }
+    Ok(rec)
+}
+
+pub async fn requeue_job_for_resume(
+    pool: &PgPool,
+    bus: &JobEventBus,
+    id: Uuid,
+    message: &str,
+) -> Result<Option<JobRecord>> {
+    let row = sqlx::query_as::<_, JobRow>(
+        r#"
+        UPDATE jobs
+        SET status = 'queued',
+            progress_pct = 0,
+            message = $2,
+            finished_at = NULL
+        WHERE id = $1 AND status IN ('queued', 'running')
+        RETURNING id, job_type, target_label, status, progress_pct, message, created_at, started_at, finished_at
+        "#,
+    )
+    .bind(id)
+    .bind(message)
+    .fetch_optional(pool)
+    .await?;
+    let rec: Option<JobRecord> = row.map(Into::into);
+    if let Some(ref r) = rec {
+        bus.publish(r.clone());
+    }
     Ok(rec)
 }
 
@@ -126,10 +245,38 @@ pub async fn list_recent_jobs(pool: &PgPool, limit: i64) -> Result<Vec<JobRecord
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+pub async fn list_incomplete_jobs(pool: &PgPool) -> Result<Vec<JobWithPayload>> {
+    let rows = sqlx::query_as::<_, JobPayloadRow>(
+        r#"
+        SELECT id, job_type, target_label, status, progress_pct, message, payload, created_at, started_at, finished_at
+        FROM jobs
+        WHERE status IN ('queued', 'running')
+        ORDER BY created_at ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
 pub async fn get_job(pool: &PgPool, id: Uuid) -> Result<Option<JobRecord>> {
     let row = sqlx::query_as::<_, JobRow>(
         r#"
         SELECT id, job_type, target_label, status, progress_pct, message, created_at, started_at, finished_at
+        FROM jobs
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(Into::into))
+}
+
+pub async fn get_job_with_payload(pool: &PgPool, id: Uuid) -> Result<Option<JobWithPayload>> {
+    let row = sqlx::query_as::<_, JobPayloadRow>(
+        r#"
+        SELECT id, job_type, target_label, status, progress_pct, message, payload, created_at, started_at, finished_at
         FROM jobs
         WHERE id = $1
         "#,

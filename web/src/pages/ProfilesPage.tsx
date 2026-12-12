@@ -575,13 +575,15 @@ export function TierBadge({ tier }: { tier: string }) {
 
 export function StatusBadge({ status }: { status: string }) {
   const styles =
-    status === 'ready'
+    status === 'ready' || status === 'succeeded'
       ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-      : status === 'indexing' || status === 'running'
+      : status === 'indexing' || status === 'running' || status === 'queued'
         ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
         : status === 'failed'
           ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
-          : 'bg-zinc-800 text-zinc-400 border-zinc-700';
+          : status === 'cancelled'
+            ? 'bg-zinc-800/90 text-zinc-400 border-zinc-700'
+            : 'bg-zinc-800 text-zinc-400 border-zinc-700';
   return (
     <span className={`font-mono text-[10px] uppercase px-1.5 py-0.5 border ${styles}`}>
       {status.replace('_', ' ')}

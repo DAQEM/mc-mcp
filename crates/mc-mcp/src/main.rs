@@ -93,6 +93,10 @@ async fn run_serve() -> Result<()> {
         cfg.max_concurrent_jobs,
     )?;
 
+    if let Err(err) = worker.recover_interrupted_jobs().await {
+        tracing::error!(error = %err, "failed to recover interrupted indexing jobs on startup");
+    }
+
     let oidc_client = match cfg.oidc.clone() {
         Some(oidc_cfg) => {
             tracing::info!(

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Plus, Trash2, Key, Copy, Check, Shield } from 'lucide-react';
+import { Plus, Trash2, Key, Copy, Check, Shield, Square, RotateCcw } from 'lucide-react';
 import { api, type AuthMeResponse, type JobRecord } from '../api/client';
 import { StatusBadge } from './ProfilesPage';
 import { UserAvatar } from '../components/UserAvatar';
@@ -69,6 +69,32 @@ export function SettingsPage({ jobs, authMe, oidcProviderName = 'OIDC' }: Settin
     mutationFn: (id: number) => api.revokeToken(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['tokens'] }),
   });
+
+  const cancelJobMutation = useMutation({
+    mutationFn: (id: string) => api.cancelJob(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['sources'] });
+      qc.invalidateQueries({ queryKey: ['mc-manifest'] });
+    },
+  });
+
+  const cancelAllJobsMutation = useMutation({
+    mutationFn: () => api.cancelAllJobs(),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['sources'] });
+      qc.invalidateQueries({ queryKey: ['mc-manifest'] });
+    },
+  });
+
+  const retryJobMutation = useMutation({
+    mutationFn: (id: string) => api.retryJob(id, true),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['sources'] });
+      qc.invalidateQueries({ queryKey: ['mc-manifest'] });
+    },
+  });
+
+  const hasActiveJobs = jobs.some((j) => j.status === 'queued' || j.status === 'running');
 
   const toggleScope = (s: string) => {
     setScopes((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
@@ -329,9 +355,21 @@ export function SettingsPage({ jobs, authMe, oidcProviderName = 'OIDC' }: Settin
 
       {/* Jobs History Log */}
       <section className="space-y-3">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-          Indexing Jobs Log (Live SSE)
-        </h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            Indexing Jobs Log (Live SSE)
+          </h2>
+          {hasActiveJobs && (
+            <button
+              type="button"
+              disabled={cancelAllJobsMutation.isPending}
+              onClick={() => cancelAllJobsMutation.mutate()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border border-rose-500/40 bg-rose-950/30 text-rose-300 hover:bg-rose-950/60 disabled:opacity-50"
+            >
+              <Square className="w-3 h-3 fill-current" /> Stop All Active
+            </button>
+          )}
+        </div>
         <div className="border border-zinc-800 overflow-x-auto">
           <table className="w-full text-xs">
             <thead className="bg-zinc-900/80 text-zinc-400 text-left border-b border-zinc-800">
@@ -341,25 +379,57 @@ export function SettingsPage({ jobs, authMe, oidcProviderName = 'OIDC' }: Settin
                 <th className="py-2 px-3 font-medium">Status</th>
                 <th className="py-2 px-3 font-medium">Progress</th>
                 <th className="py-2 px-3 font-medium">Message</th>
+                <th className="py-2 px-3 font-medium text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800/70">
-              {jobs.map((j) => (
-                <tr key={j.id}>
-                  <td className="py-2 px-3 font-mono text-zinc-400">{j.job_type}</td>
-                  <td className="py-2 px-3 font-mono text-zinc-200">{j.target_label}</td>
-                  <td className="py-2 px-3">
-                    <StatusBadge status={j.status} />
-                  </td>
-                  <td className="py-2 px-3 font-mono text-zinc-300">{j.progress_pct}%</td>
-                  <td className="py-2 px-3 text-zinc-400 max-w-md truncate" title={j.message}>
-                    {j.message}
-                  </td>
-                </tr>
-              ))}
+              {jobs.map((j) => {
+                const isActive = j.status === 'queued' || j.status === 'running';
+                const canRestart =
+                  j.job_type === 'index_minecraft' || j.job_type === 'index_maven';
+                return (
+                  <tr key={j.id}>
+                    <td className="py-2 px-3 font-mono text-zinc-400">{j.job_type}</td>
+                    <td className="py-2 px-3 font-mono text-zinc-200">{j.target_label}</td>
+                    <td className="py-2 px-3">
+                      <StatusBadge status={j.status} />
+                    </td>
+                    <td className="py-2 px-3 font-mono text-zinc-300">{j.progress_pct}%</td>
+                    <td className="py-2 px-3 text-zinc-400 max-w-md truncate" title={j.message}>
+                      {j.message}
+                    </td>
+                    <td className="py-2 px-3 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        {isActive && (
+                          <button
+                            type="button"
+                            disabled={cancelJobMutation.isPending}
+                            onClick={() => cancelJobMutation.mutate(j.id)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+                            title="Stop / kill job"
+                          >
+                            <Square className="w-2.5 h-2.5 fill-current" /> Stop
+                          </button>
+                        )}
+                        {canRestart && (
+                          <button
+                            type="button"
+                            disabled={retryJobMutation.isPending}
+                            onClick={() => retryJobMutation.mutate(j.id)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+                            title={isActive ? 'Kill and restart job' : 'Restart / retry job'}
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" /> Restart
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
               {jobs.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="py-6 text-center text-zinc-500">
+                  <td colSpan={6} className="py-6 text-center text-zinc-500">
                     No indexing jobs recorded yet.
                   </td>
                 </tr>

@@ -1,14 +1,15 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Folder, FileArchive, ChevronRight, Download, RefreshCw, Trash2 } from 'lucide-react';
-import { api, type SourceRecord } from '../api/client';
+import { Folder, FileArchive, ChevronRight, Download, RefreshCw, Trash2, Square, RotateCcw } from 'lucide-react';
+import { api, type JobRecord, type SourceRecord } from '../api/client';
 import { StatusBadge } from './ProfilesPage';
 
 interface MavenPageProps {
   selectedProfileSlug: string | null;
+  jobs: JobRecord[];
 }
 
-export function MavenPage({ selectedProfileSlug }: MavenPageProps) {
+export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
   const qc = useQueryClient();
   const [selectedRepo, setSelectedRepo] = useState('daqem-releases');
   const [browsePath, setBrowsePath] = useState('com/daqem');
@@ -60,6 +61,13 @@ export function MavenPage({ selectedProfileSlug }: MavenPageProps) {
     },
   });
 
+  const cancelJobMutation = useMutation({
+    mutationFn: (jobId: string) => api.cancelJob(jobId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['sources'] });
+    },
+  });
+
   const deleteSourceMutation = useMutation({
     mutationFn: (id: number) => api.deleteSource(id),
     onSuccess: () => {
@@ -71,6 +79,31 @@ export function MavenPage({ selectedProfileSlug }: MavenPageProps) {
   const repos = reposQuery.data?.repositories ?? [];
   const mavenSources = sourcesQuery.data?.sources ?? [];
   const breadcrumbs = browsePath.split('/').filter(Boolean);
+
+  const activeJobByKey = new Map<string, JobRecord>();
+  for (const job of jobs) {
+    if (
+      job.job_type === 'index_maven' &&
+      (job.status === 'queued' || job.status === 'running')
+    ) {
+      activeJobByKey.set(job.target_label, job);
+    }
+  }
+
+  const reindexSource = (src: SourceRecord) => {
+    const [group_id, artifact_id] = src.origin.split(':');
+    if (!group_id || !artifact_id) return;
+    const repo = repos.find((r) => r.id === src.repository_id) ?? repos[0];
+    if (!repo) return;
+    loadMutation.mutate({
+      repository_name: repo.name,
+      group_id,
+      artifact_id,
+      version: src.version,
+      profile_slugs: selectedProfileSlug ? [selectedProfileSlug] : [],
+      force: true,
+    });
+  };
 
   const handleBrowseDir = (entryPath: string) => {
     setBrowsePath(entryPath);
@@ -322,25 +355,59 @@ export function MavenPage({ selectedProfileSlug }: MavenPageProps) {
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800/70">
-              {mavenSources.map((src) => (
+              {mavenSources.map((src) => {
+                const liveJob =
+                  activeJobByKey.get(`${src.origin}:${src.version}`) ??
+                  activeJobByKey.get(`${src.origin}:latest`);
+                return (
                 <tr key={src.id} className="hover:bg-zinc-900/40">
                   <td className="py-2 px-3 font-mono text-zinc-200">{src.origin}</td>
                   <td className="py-2 px-3 font-mono text-zinc-300">{src.version}</td>
                   <td className="py-2 px-3">
-                    <StatusBadge status={src.status} />
+                    <div className="flex items-center gap-1.5">
+                      <StatusBadge status={liveJob ? 'indexing' : src.status} />
+                      {liveJob && (
+                        <span className="font-mono text-[11px] text-amber-300">
+                          {liveJob.progress_pct}%
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="py-2 px-3 font-mono text-right text-zinc-300">
                     {src.symbol_count.toLocaleString()}
                   </td>
                   <td className="py-2 px-3 text-right">
                     <div className="inline-flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void checkUpdatesForSource(src)}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
-                      >
-                        <RefreshCw className="w-2.5 h-2.5" /> Check Updates
-                      </button>
+                      {liveJob ? (
+                        <button
+                          type="button"
+                          disabled={cancelJobMutation.isPending}
+                          onClick={() => cancelJobMutation.mutate(liveJob.id)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+                          title="Stop / kill indexing job"
+                        >
+                          <Square className="w-2.5 h-2.5 fill-current" /> Stop
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={loadMutation.isPending}
+                            onClick={() => reindexSource(src)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+                            title="Re-index artifact"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" /> Re-index
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void checkUpdatesForSource(src)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                          >
+                            <RefreshCw className="w-2.5 h-2.5" /> Check Updates
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         onClick={() => deleteSourceMutation.mutate(src.id)}
@@ -352,7 +419,8 @@ export function MavenPage({ selectedProfileSlug }: MavenPageProps) {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
               {mavenSources.length === 0 && (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-zinc-500">

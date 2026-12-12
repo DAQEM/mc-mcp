@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Download, RefreshCw, Trash2 } from 'lucide-react';
+import { Download, RefreshCw, Trash2, Square, RotateCcw } from 'lucide-react';
 import { api, type JobRecord } from '../api/client';
 import { StatusBadge } from './ProfilesPage';
 
@@ -20,6 +20,22 @@ export function MinecraftPage({ jobs }: MinecraftPageProps) {
   const indexMutation = useMutation({
     mutationFn: ({ version, force }: { version: string; force: boolean }) =>
       api.indexMinecraft(version, force),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['mc-manifest'] });
+      qc.invalidateQueries({ queryKey: ['sources'] });
+    },
+  });
+
+  const cancelMutation = useMutation({
+    mutationFn: (jobId: string) => api.cancelJob(jobId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['mc-manifest'] });
+      qc.invalidateQueries({ queryKey: ['sources'] });
+    },
+  });
+
+  const retryMutation = useMutation({
+    mutationFn: (jobId: string) => api.retryJob(jobId, true),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['mc-manifest'] });
       qc.invalidateQueries({ queryKey: ['sources'] });
@@ -117,20 +133,51 @@ export function MinecraftPage({ jobs }: MinecraftPageProps) {
                   </td>
                   <td className="py-2 px-3 text-right">
                     <div className="inline-flex items-center gap-1.5">
-                      {!v.indexed ? (
+                      {liveJob ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={cancelMutation.isPending}
+                            onClick={() => cancelMutation.mutate(liveJob.id)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+                            title="Stop / kill indexing job"
+                          >
+                            <Square className="w-2.5 h-2.5 fill-current" /> Stop
+                          </button>
+                          <button
+                            type="button"
+                            disabled={retryMutation.isPending}
+                            onClick={() => retryMutation.mutate(liveJob.id)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-zinc-900 border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+                            title="Kill and restart indexing from scratch"
+                          >
+                            <RotateCcw className="w-3 h-3" /> Restart
+                          </button>
+                        </>
+                      ) : !v.indexed ? (
                         <button
                           type="button"
-                          disabled={Boolean(liveJob) || indexMutation.isPending}
-                          onClick={() => indexMutation.mutate({ version: v.id, force: false })}
+                          disabled={indexMutation.isPending}
+                          onClick={() =>
+                            indexMutation.mutate({ version: v.id, force: v.status === 'failed' })
+                          }
                           className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
                         >
-                          <Download className="w-3 h-3" /> Load
+                          {v.status === 'failed' ? (
+                            <>
+                              <RotateCcw className="w-3 h-3" /> Retry
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-3 h-3" /> Load
+                            </>
+                          )}
                         </button>
                       ) : (
                         <>
                           <button
                             type="button"
-                            disabled={Boolean(liveJob)}
+                            disabled={indexMutation.isPending}
                             onClick={() => indexMutation.mutate({ version: v.id, force: true })}
                             className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-zinc-900 border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
                           >

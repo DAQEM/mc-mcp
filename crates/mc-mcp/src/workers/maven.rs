@@ -1,5 +1,5 @@
 use crate::db::{jobs, profiles, sources};
-use crate::workers::WorkerPool;
+use crate::workers::{JobCancelToken, WorkerPool};
 use anyhow::{Context, Result, anyhow, bail};
 use mc_mcp_core::{
     bytecode::parse_class_bytes_to_symbols,
@@ -275,6 +275,19 @@ pub async fn run_maven_index(
     job_id: Uuid,
     req: &MavenIndexRequest,
 ) -> Result<(SourceRecord, bool)> {
+    run_maven_index_cancellable(worker, job_id, req, &JobCancelToken::new()).await
+}
+
+pub async fn run_maven_index_cancellable(
+    worker: &WorkerPool,
+    job_id: Uuid,
+    req: &MavenIndexRequest,
+    cancel: &JobCancelToken,
+) -> Result<(SourceRecord, bool)> {
+    if cancel.is_cancelled() {
+        bail!("Stopped by user");
+    }
+
     jobs::update_job_progress(
         &worker.pool,
         &worker.bus,
@@ -318,6 +331,8 @@ pub async fn run_maven_index(
     let origin = format!("{}:{}", req.group_id.trim(), req.artifact_id.trim());
     let group_path = req.group_id.trim().replace('.', "/");
     let artifact = req.artifact_id.trim();
+
+    worker.set_active_source_key(job_id, "maven", &origin, &version);
 
     let existing = sources::get_source_by_key(&worker.pool, "maven", &origin, &version).await?;
     let source = sources::upsert_source(
@@ -432,12 +447,22 @@ pub async fn run_maven_index(
     let sp_opt = has_sources.then(|| sources_path.clone());
     let bp_opt = has_binary.then(|| binary_path.clone());
     let artifact_owned = artifact.to_string();
+    let cancel_extract = cancel.clone();
 
     let extraction = tokio::task::spawn_blocking(move || {
-        extract_maven_archives(&artifact_owned, sp_opt.as_deref(), bp_opt.as_deref())
+        extract_maven_archives(
+            &artifact_owned,
+            sp_opt.as_deref(),
+            bp_opt.as_deref(),
+            &cancel_extract,
+        )
     })
     .await
     .context("maven extraction task panicked")??;
+
+    if cancel.is_cancelled() {
+        bail!("Stopped by user");
+    }
 
     jobs::update_job_progress(
         &worker.pool,
@@ -540,6 +565,7 @@ fn extract_maven_archives(
     artifact_id: &str,
     sources_jar: Option<&Path>,
     binary_jar: Option<&Path>,
+    cancel: &JobCancelToken,
 ) -> Result<ArchiveExtraction> {
     let mut loader = infer_loader_from_str(artifact_id);
     let mut bytecode_symbols = Vec::new();
@@ -554,6 +580,9 @@ fn extract_maven_archives(
         let mut archive = zip::ZipArchive::new(file)?;
         // First detect loader from metadata files if artifact name didn't specify
         for i in 0..archive.len() {
+            if i % 128 == 0 && cancel.is_cancelled() {
+                bail!("Stopped by user");
+            }
             if let Ok(entry) = archive.by_index(i) {
                 let name = entry.name();
                 if name == "fabric.mod.json" && loader == "unknown" {
@@ -564,6 +593,9 @@ fn extract_maven_archives(
             }
         }
         for i in 0..archive.len() {
+            if i % 64 == 0 && cancel.is_cancelled() {
+                bail!("Stopped by user");
+            }
             let Ok(mut entry) = archive.by_index(i) else {
                 continue;
             };
@@ -606,6 +638,9 @@ fn extract_maven_archives(
             }
         }
         for i in 0..archive.len() {
+            if i % 64 == 0 && cancel.is_cancelled() {
+                bail!("Stopped by user");
+            }
             let Ok(mut entry) = archive.by_index(i) else {
                 continue;
             };

@@ -302,6 +302,49 @@ pub async fn mark_source_failed(pool: &PgPool, source_id: i32, error_message: &s
     Ok(())
 }
 
+pub async fn mark_indexing_source_failed_by_key(
+    pool: &PgPool,
+    tier: &str,
+    origin: &str,
+    version: &str,
+    error_message: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE sources SET status = 'failed', error_message = $4 WHERE tier = $1 AND origin = $2 AND version = $3 AND status = 'indexing'",
+    )
+    .bind(tier)
+    .bind(origin)
+    .bind(version)
+    .bind(error_message)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn reset_stale_indexing_sources(
+    pool: &PgPool,
+    exclude_keys: &[(String, String, String)],
+    error_message: &str,
+) -> Result<u64> {
+    let rows = sqlx::query_as::<_, (i32, String, String, String)>(
+        "SELECT id, tier, origin, version FROM sources WHERE status = 'indexing'",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut count = 0u64;
+    for (id, tier, origin, version) in rows {
+        let is_resuming = exclude_keys
+            .iter()
+            .any(|(t, o, v)| t == &tier && o == &origin && v == &version);
+        if !is_resuming {
+            mark_source_failed(pool, id, error_message).await?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 pub async fn set_source_enabled(
     pool: &PgPool,
     source_id: i32,

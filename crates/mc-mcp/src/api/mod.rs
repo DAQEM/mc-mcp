@@ -150,6 +150,9 @@ pub fn build_api_router(state: AppState) -> Router {
         // Jobs & SSE
         .route("/jobs", get(jobs::list_jobs))
         .route("/jobs/stream", get(jobs::stream_jobs))
+        .route("/jobs/cancel-all", post(jobs::cancel_all_jobs))
+        .route("/jobs/{id}/cancel", post(jobs::cancel_job))
+        .route("/jobs/{id}/retry", post(jobs::retry_job))
         // API Tokens
         .route(
             "/tokens",

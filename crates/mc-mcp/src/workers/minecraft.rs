@@ -1,5 +1,5 @@
 use crate::db::{jobs, sources};
-use crate::workers::WorkerPool;
+use crate::workers::{JobCancelToken, WorkerPool};
 use anyhow::{Context, Result, anyhow, bail};
 use mc_mcp_core::{
     bytecode::parse_class_bytes_to_symbols,
@@ -12,6 +12,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -133,6 +134,18 @@ pub async fn ensure_vineflower_jar(http: &reqwest::Client, data_dir: &Path) -> R
     Ok(vf_path)
 }
 
+/// Removes temporary partial download/decompile files left behind by a cancelled or interrupted run.
+pub async fn cleanup_partial_files(data_dir: &Path, version: &str) -> Result<()> {
+    let ver_dir = data_dir.join("cache").join("minecraft").join(version);
+    for name in ["client.jar.part", "client-sources.part.jar"] {
+        let p = ver_dir.join(name);
+        if p.exists() {
+            let _ = tokio::fs::remove_file(&p).await;
+        }
+    }
+    Ok(())
+}
+
 /// Full 3-pass Minecraft 26.x unobfuscated indexing pipeline:
 /// 1. Manifest resolution + SHA-1 verified client.jar download + unobfuscated verification
 /// 2. Pass 1: Fast Java 25 bytecode indexing via `ristretto_classfile` (40%)
@@ -144,6 +157,20 @@ pub async fn run_minecraft_index(
     version: &str,
     force: bool,
 ) -> Result<SourceRecord> {
+    run_minecraft_index_cancellable(worker, job_id, version, force, &JobCancelToken::new()).await
+}
+
+pub async fn run_minecraft_index_cancellable(
+    worker: &WorkerPool,
+    job_id: Uuid,
+    version: &str,
+    force: bool,
+    cancel: &JobCancelToken,
+) -> Result<SourceRecord> {
+    if cancel.is_cancelled() {
+        bail!("Stopped by user");
+    }
+
     jobs::update_job_progress(
         &worker.pool,
         &worker.bus,
@@ -165,12 +192,24 @@ pub async fn run_minecraft_index(
     )
     .await?;
 
-    let result =
-        run_minecraft_index_inner(worker, job_id, version, force, existing.as_ref(), source.id)
-            .await;
+    let result = run_minecraft_index_inner(
+        worker,
+        job_id,
+        version,
+        force,
+        existing.as_ref(),
+        source.id,
+        cancel,
+    )
+    .await;
 
     if let Err(err) = &result {
-        let _ = sources::mark_source_failed(&worker.pool, source.id, &format!("{err:#}")).await;
+        let msg = if cancel.is_cancelled() {
+            "Indexing stopped by user".to_string()
+        } else {
+            format!("{err:#}")
+        };
+        let _ = sources::mark_source_failed(&worker.pool, source.id, &msg).await;
     }
     result
 }
@@ -182,6 +221,7 @@ async fn run_minecraft_index_inner(
     force: bool,
     existing: Option<&SourceRecord>,
     source_id: i32,
+    cancel: &JobCancelToken,
 ) -> Result<SourceRecord> {
     let manifest = fetch_mojang_manifest(&worker.http, &worker.data_dir).await?;
     let entry = manifest
@@ -293,11 +333,16 @@ async fn run_minecraft_index_inner(
 
     let jar_for_pass1 = client_jar_path.clone();
     let version_owned = version.to_string();
+    let cancel_pass1 = cancel.clone();
     let (bytecode_symbols, resources) = tokio::task::spawn_blocking(move || {
-        extract_minecraft_bytecode_and_resources(&jar_for_pass1, &version_owned)
+        extract_minecraft_bytecode_and_resources(&jar_for_pass1, &version_owned, &cancel_pass1)
     })
     .await
     .context("Pass 1 bytecode task panicked")??;
+
+    if cancel.is_cancelled() {
+        bail!("Stopped by user");
+    }
 
     sources::replace_source_symbols(&worker.pool, source_id, &bytecode_symbols).await?;
     sources::replace_source_resources(&worker.pool, source_id, &resources).await?;
@@ -328,6 +373,10 @@ async fn run_minecraft_index_inner(
             .await
             .context("vineflower semaphore closed")?;
 
+        if cancel.is_cancelled() {
+            bail!("Stopped by user");
+        }
+
         jobs::update_job_progress(
             &worker.pool,
             &worker.bus,
@@ -343,7 +392,15 @@ async fn run_minecraft_index_inner(
             .unwrap_or(2)
             .to_string();
 
-        let output = Command::new("java")
+        // Decompile into a temporary `.jar` file (Vineflower requires a .jar/.zip extension
+        // to write a JAR archive) and atomically rename on success so kills/restarts never
+        // leave a corrupt `client-sources.jar`.
+        let tmp_sources_jar = ver_dir.join("client-sources.part.jar");
+        if tmp_sources_jar.exists() {
+            let _ = tokio::fs::remove_file(&tmp_sources_jar).await;
+        }
+
+        let child = Command::new("java")
             .arg(format!("-Xmx{}", worker.vineflower_xmx))
             .arg("-jar")
             .arg(&vf_jar)
@@ -352,12 +409,27 @@ async fn run_minecraft_index_inner(
             .arg("-ind=    ")
             .arg(format!("-thr={cpus}"))
             .arg(&client_jar_path)
-            .arg(&sources_jar_path)
-            .output()
-            .await
+            .arg(&tmp_sources_jar)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
             .context("failed to invoke Java 25 JRE for Vineflower decompilation")?;
 
+        let output = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                // Dropping `child` triggers `kill_on_drop(true)` -> SIGKILL on the Java process.
+                let _ = tokio::fs::remove_file(&tmp_sources_jar).await;
+                bail!("Stopped by user");
+            }
+            res = child.wait_with_output() => {
+                res.context("failed while waiting for Vineflower Java process")?
+            }
+        };
+
         if !output.status.success() {
+            let _ = tokio::fs::remove_file(&tmp_sources_jar).await;
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             bail!(
@@ -367,6 +439,14 @@ async fn run_minecraft_index_inner(
                 stdout.chars().take(500).collect::<String>()
             );
         }
+
+        tokio::fs::rename(&tmp_sources_jar, &sources_jar_path)
+            .await
+            .context("failed to finalize decompiled client-sources.jar")?;
+    }
+
+    if cancel.is_cancelled() {
+        bail!("Stopped by user");
     }
 
     jobs::update_job_progress(
@@ -375,14 +455,15 @@ async fn run_minecraft_index_inner(
         job_id,
         "running",
         80,
-        &format!("Pass 3: Enriching symbols with tree-sitter-java AST from client-sources.jar"),
+        "Pass 3: Enriching symbols with tree-sitter-java AST from client-sources.jar",
     )
     .await?;
 
     // Pass 3: AST enrichment from client-sources.jar
     let src_jar_for_pass3 = sources_jar_path.clone();
+    let cancel_pass3 = cancel.clone();
     let merged_symbols = tokio::task::spawn_blocking(move || -> Result<Vec<ExtractedSymbol>> {
-        let ast_symbols = extract_minecraft_ast(&src_jar_for_pass3)?;
+        let ast_symbols = extract_minecraft_ast(&src_jar_for_pass3, &cancel_pass3)?;
         Ok(sources::merge_bytecode_and_ast_symbols(
             bytecode_symbols,
             ast_symbols,
@@ -390,6 +471,10 @@ async fn run_minecraft_index_inner(
     })
     .await
     .context("Pass 3 AST task panicked")??;
+
+    if cancel.is_cancelled() {
+        bail!("Stopped by user");
+    }
 
     let sym_count = sources::replace_source_symbols(&worker.pool, source_id, &merged_symbols).await?;
 
@@ -422,6 +507,7 @@ async fn run_minecraft_index_inner(
 fn extract_minecraft_bytecode_and_resources(
     client_jar: &Path,
     version: &str,
+    cancel: &JobCancelToken,
 ) -> Result<(Vec<ExtractedSymbol>, Vec<ExtractedResource>)> {
     let file = std::fs::File::open(client_jar)?;
     let mut archive = zip::ZipArchive::new(file)?;
@@ -430,6 +516,9 @@ fn extract_minecraft_bytecode_and_resources(
     let mut mc_class_count = 0usize;
     let mut top_level_obf_count = 0usize;
     for i in 0..archive.len() {
+        if i % 256 == 0 && cancel.is_cancelled() {
+            bail!("Stopped by user");
+        }
         if let Ok(entry) = archive.by_index(i) {
             let name = entry.name();
             if name.ends_with(".class") {
@@ -452,6 +541,9 @@ fn extract_minecraft_bytecode_and_resources(
     let mut resources = Vec::new();
 
     for i in 0..archive.len() {
+        if i % 128 == 0 && cancel.is_cancelled() {
+            bail!("Stopped by user");
+        }
         let Ok(mut entry) = archive.by_index(i) else {
             continue;
         };
@@ -485,12 +577,18 @@ fn extract_minecraft_bytecode_and_resources(
     Ok((symbols, resources))
 }
 
-fn extract_minecraft_ast(sources_jar: &Path) -> Result<Vec<ExtractedSymbol>> {
+fn extract_minecraft_ast(
+    sources_jar: &Path,
+    cancel: &JobCancelToken,
+) -> Result<Vec<ExtractedSymbol>> {
     let file = std::fs::File::open(sources_jar)?;
     let mut archive = zip::ZipArchive::new(file)?;
     let mut symbols = Vec::new();
 
     for i in 0..archive.len() {
+        if i % 64 == 0 && cancel.is_cancelled() {
+            bail!("Stopped by user");
+        }
         let Ok(mut entry) = archive.by_index(i) else {
             continue;
         };

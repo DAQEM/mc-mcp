@@ -265,7 +265,7 @@ export interface JobRecord {
   id: string;
   job_type: string;
   target_label: string;
-  status: 'queued' | 'running' | 'succeeded' | 'failed';
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
   progress_pct: number;
   message: string;
   created_at: string;
@@ -437,6 +437,17 @@ export const api = {
 
   // Jobs & Tokens
   listJobs: () => apiFetch<{ jobs: JobRecord[] }>('/api/jobs'),
+  cancelJob: (id: string) =>
+    apiFetch<JobRecord>(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  cancelAllJobs: () =>
+    apiFetch<{ cancelled_count: number; jobs: JobRecord[] }>('/api/jobs/cancel-all', {
+      method: 'POST',
+    }),
+  retryJob: (id: string, force = true) =>
+    apiFetch<JobRecord>(`/api/jobs/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
   listTokens: () => apiFetch<{ tokens: ApiTokenRecord[] }>('/api/tokens'),
   createToken: (name: string, scopes: string[]) =>
     apiFetch<{ token: ApiTokenRecord; secret: string }>('/api/tokens', {

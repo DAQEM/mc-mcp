@@ -1,8 +1,9 @@
-use crate::api::{ApiResult, AppState};
+use crate::api::{ApiError, ApiResult, AppState};
 use crate::db::jobs;
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
+    http::StatusCode,
     response::sse::{Event, KeepAlive, Sse},
 };
 use futures::stream::{self, Stream, StreamExt};
@@ -10,10 +11,16 @@ use serde::Deserialize;
 use std::convert::Infallible;
 use std::time::Duration;
 use tokio_stream::wrappers::BroadcastStream;
+use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
 pub struct JobsQuery {
     pub limit: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RetryJobBody {
+    pub force: Option<bool>,
 }
 
 pub async fn list_jobs(
@@ -55,4 +62,56 @@ pub async fn stream_jobs(
             .interval(Duration::from_secs(15))
             .text("ping"),
     )
+}
+
+pub async fn cancel_job(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(cancelled) = state.worker.cancel_job(id).await? {
+        return Ok(Json(
+            serde_json::to_value(cancelled).map_err(|e| ApiError::internal(e.to_string()))?,
+        ));
+    }
+
+    match jobs::get_job(&state.pool, id).await? {
+        Some(existing) => Err(ApiError::conflict(format!(
+            "job {id} is already {}",
+            existing.status
+        ))),
+        None => Err(ApiError::not_found(format!("job {id} not found"))),
+    }
+}
+
+pub async fn cancel_all_jobs(
+    State(state): State<AppState>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let cancelled = state.worker.cancel_all_jobs().await?;
+    Ok(Json(serde_json::json!({
+        "cancelled_count": cancelled.len(),
+        "jobs": cancelled,
+    })))
+}
+
+pub async fn retry_job(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    body: Option<Json<RetryJobBody>>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let force = body.and_then(|Json(b)| b.force);
+    let restarted = state.worker.restart_job(id, force).await.map_err(|err| {
+        let msg = format!("{err:#}");
+        if msg.contains("not found") {
+            ApiError::not_found(msg)
+        } else if msg.contains("cannot be restarted") || msg.contains("no saved") || msg.contains("incomplete") {
+            ApiError::bad_request(msg)
+        } else {
+            ApiError::internal(msg)
+        }
+    })?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::to_value(restarted).map_err(|e| ApiError::internal(e.to_string()))?),
+    ))
 }

@@ -120,7 +120,11 @@ export function App() {
           next[idx] = updated;
           return next;
         });
-        if (updated.status === 'succeeded' || updated.status === 'failed') {
+        if (
+          updated.status === 'succeeded' ||
+          updated.status === 'failed' ||
+          updated.status === 'cancelled'
+        ) {
           void qc.invalidateQueries({ queryKey: ['sources'] });
           void qc.invalidateQueries({ queryKey: ['profiles'] });
           void qc.invalidateQueries({ queryKey: ['mc-manifest'] });
@@ -390,7 +394,7 @@ export function App() {
           <ProfilesPage selectedSlug={selectedSlug} onSelectSlug={setSelectedSlug} />
         )}
         {tab === 'minecraft' && <MinecraftPage jobs={jobs} />}
-        {tab === 'maven' && <MavenPage selectedProfileSlug={selectedSlug} />}
+        {tab === 'maven' && <MavenPage selectedProfileSlug={selectedSlug} jobs={jobs} />}
         {tab === 'explorer' && <ExplorerPage profileSlug={selectedSlug} />}
         {tab === 'validator' && <ValidatorPage profileSlug={selectedSlug} />}
         {tab === 'settings' && (
