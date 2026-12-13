@@ -215,7 +215,18 @@ async fn load_single_class_bytecode(
     // (including Record components & exact major/minor class version).
     if let Some(bin_path) = &source_rec.binary_jar_path {
         let entry_name = format!("{}.class", fqcn.replace('.', "/"));
-        if let Ok(Some(bytes)) = workers::read_zip_entry_bytes(Path::new(bin_path), &entry_name) {
+        let bin = Path::new(bin_path);
+        // Fast path: if file_path records a nested binary jar prefix (e.g. `META-INF/jars/foo.jar!/...`),
+        // try that nested jar directly first before scanning all nested jars.
+        if let Some((jar_prefix, _)) = type_sym.file_path.rsplit_once("!/")
+            && !jar_prefix.ends_with("-sources.jar")
+        {
+            let prefixed = format!("{jar_prefix}!/{entry_name}");
+            if let Ok(Some(bytes)) = workers::read_zip_entry_bytes(bin, &prefixed) {
+                return inspect_class_bytes(&bytes);
+            }
+        }
+        if let Ok(Some(bytes)) = workers::read_zip_entry_bytes(bin, &entry_name) {
             return inspect_class_bytes(&bytes);
         }
     }

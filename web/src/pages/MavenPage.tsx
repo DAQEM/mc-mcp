@@ -1,6 +1,18 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Folder, FileArchive, ChevronRight, Download, RefreshCw, Trash2, Square, RotateCcw } from 'lucide-react';
+import {
+  Folder,
+  FileArchive,
+  ChevronRight,
+  Download,
+  RefreshCw,
+  Trash2,
+  Square,
+  RotateCcw,
+  Search,
+  X,
+  Check,
+} from 'lucide-react';
 import { api, type JobRecord, type SourceRecord } from '../api/client';
 import { StatusBadge } from './ProfilesPage';
 
@@ -13,13 +25,10 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
   const qc = useQueryClient();
   const [selectedRepo, setSelectedRepo] = useState('daqem-releases');
   const [browsePath, setBrowsePath] = useState('com/daqem');
+  const [searchQuery, setSearchQuery] = useState('');
   const [manualRepo, setManualRepo] = useState('daqem-releases');
   const [manualGav, setManualGav] = useState('');
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
-  const [selectedArtifact, setSelectedArtifact] = useState<{
-    group: string;
-    artifact: string;
-  } | null>(null);
 
   const reposQuery = useQuery({
     queryKey: ['repositories'],
@@ -34,15 +43,41 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
     queryFn: () => api.browseMaven(selectedRepo, browsePath),
     retry: false,
   });
+
+  const breadcrumbs = useMemo(
+    () => browsePath.split('/').filter(Boolean),
+    [browsePath],
+  );
+
+  // Detect whether the currently browsed directory is a Maven artifact directory
+  // (contains maven-metadata.xml and has at least group/artifact segments).
+  const currentArtifact = useMemo(() => {
+    const entries = browseQuery.data?.entries;
+    if (!entries || breadcrumbs.length < 2) return null;
+    const hasMetadata = entries.some(
+      (e) => e.entry_type === 'file' && e.name === 'maven-metadata.xml',
+    );
+    if (!hasMetadata) return null;
+    return {
+      group: breadcrumbs.slice(0, -1).join('.'),
+      artifact: breadcrumbs[breadcrumbs.length - 1] ?? '',
+    };
+  }, [browseQuery.data?.entries, breadcrumbs]);
+
   const versionsQuery = useQuery({
-    queryKey: ['maven-versions', selectedRepo, selectedArtifact?.group, selectedArtifact?.artifact],
+    queryKey: [
+      'maven-versions',
+      selectedRepo,
+      currentArtifact?.group,
+      currentArtifact?.artifact,
+    ],
     queryFn: () =>
       api.listMavenVersions(
         selectedRepo,
-        selectedArtifact!.group,
-        selectedArtifact!.artifact,
+        currentArtifact!.group,
+        currentArtifact!.artifact,
       ),
-    enabled: Boolean(selectedArtifact),
+    enabled: Boolean(currentArtifact),
     retry: false,
   });
 
@@ -78,7 +113,6 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
 
   const repos = reposQuery.data?.repositories ?? [];
   const mavenSources = sourcesQuery.data?.sources ?? [];
-  const breadcrumbs = browsePath.split('/').filter(Boolean);
 
   const activeJobByKey = new Map<string, JobRecord>();
   for (const job of jobs) {
@@ -89,6 +123,46 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
       activeJobByKey.set(job.target_label, job);
     }
   }
+
+  const indexedSourceByKey = useMemo(() => {
+    const map = new Map<string, SourceRecord>();
+    for (const src of mavenSources) {
+      map.set(`${src.origin}:${src.version}`, src);
+    }
+    return map;
+  }, [mavenSources]);
+
+  // Sort version folders newest-first when browsing an artifact directory, then apply search filter
+  const visibleEntries = useMemo(() => {
+    const raw = browseQuery.data?.entries ?? [];
+    let ordered = raw;
+
+    if (currentArtifact && versionsQuery.data?.versions.length) {
+      const rankByVersion = new Map<string, number>();
+      const vers = versionsQuery.data.versions;
+      for (let i = 0; i < vers.length; i++) {
+        // Higher index in maven-metadata.xml = newer -> lower sort rank so newest appears first
+        rankByVersion.set(vers[i]!, vers.length - 1 - i);
+      }
+      const dirs = raw.filter((e) => e.entry_type === 'directory');
+      const files = raw.filter((e) => e.entry_type !== 'directory');
+      dirs.sort((a, b) => {
+        const ra = rankByVersion.get(a.name);
+        const rb = rankByVersion.get(b.name);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+        return b.name.localeCompare(a.name, undefined, { numeric: true });
+      });
+      ordered = [...dirs, ...files];
+    }
+
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return ordered;
+    return ordered.filter((entry) => entry.name.toLowerCase().includes(q));
+  }, [browseQuery.data?.entries, currentArtifact, versionsQuery.data?.versions, searchQuery]);
+
+  const totalEntries = browseQuery.data?.entries.length ?? 0;
 
   const reindexSource = (src: SourceRecord) => {
     const [group_id, artifact_id] = src.origin.split(':');
@@ -107,15 +181,7 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
 
   const handleBrowseDir = (entryPath: string) => {
     setBrowsePath(entryPath);
-    // Heuristic: if this directory contains version subdirs (or 3+ segments), also offer version lookup
-    const segs = entryPath.split('/').filter(Boolean);
-    if (segs.length >= 3) {
-      const artifact = segs[segs.length - 1] ?? '';
-      const group = segs.slice(0, -1).join('.');
-      setSelectedArtifact({ group, artifact });
-    } else {
-      setSelectedArtifact(null);
-    }
+    setSearchQuery('');
   };
 
   const handleManualSubmit = (e: React.FormEvent) => {
@@ -155,7 +221,7 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 h-[calc(100vh-3rem)] divide-y lg:divide-y-0 lg:divide-x divide-zinc-800">
-      {/* Left: Reposilite Browser + Manual GAV Loader */}
+      {/* Left: Repository Tree Browser + Manual GAV Loader */}
       <section className="flex flex-col min-h-0 overflow-hidden">
         <div className="px-4 py-3 border-b border-zinc-800 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
@@ -164,8 +230,9 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
               value={selectedRepo}
               onChange={(e) => {
                 setSelectedRepo(e.target.value);
+                setManualRepo(e.target.value);
                 setBrowsePath('');
-                setSelectedArtifact(null);
+                setSearchQuery('');
               }}
               className="px-2 py-1 text-xs font-mono bg-zinc-900 border border-zinc-800 text-zinc-200"
             >
@@ -181,10 +248,7 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
           <div className="flex items-center flex-wrap gap-1 text-xs font-mono text-zinc-400">
             <button
               type="button"
-              onClick={() => {
-                setBrowsePath('');
-                setSelectedArtifact(null);
-              }}
+              onClick={() => handleBrowseDir('')}
               className="hover:text-emerald-300"
             >
               /
@@ -205,44 +269,42 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
               );
             })}
           </div>
-        </div>
 
-        {/* Artifact Versions Quick Bar if browsing an artifact dir */}
-        {selectedArtifact && versionsQuery.data && versionsQuery.data.versions.length > 0 && (
-          <div className="px-4 py-2.5 bg-zinc-900/70 border-b border-zinc-800 space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-mono text-emerald-300">
-                {selectedArtifact.group}:{selectedArtifact.artifact}
-              </span>
-              <span className="text-zinc-500">
-                {versionsQuery.data.versions.length} versions
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-              {[...versionsQuery.data.versions]
-                .reverse()
-                .slice(0, 16)
-                .map((ver) => (
-                  <button
-                    key={ver}
-                    type="button"
-                    onClick={() =>
-                      loadMutation.mutate({
-                        repository_name: selectedRepo,
-                        group_id: selectedArtifact.group,
-                        artifact_id: selectedArtifact.artifact,
-                        version: ver,
-                        profile_slugs: selectedProfileSlug ? [selectedProfileSlug] : [],
-                      })
-                    }
-                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono bg-zinc-950 border border-zinc-700 text-zinc-200 hover:border-emerald-500 hover:text-emerald-300"
-                  >
-                    <Download className="w-2.5 h-2.5" /> {ver}
-                  </button>
-                ))}
+          {/* Searchbar */}
+          <div className="relative flex items-center">
+            <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={
+                currentArtifact
+                  ? `Search versions of ${currentArtifact.group}:${currentArtifact.artifact}...`
+                  : 'Filter folders and files...'
+              }
+              className="w-full pl-8 pr-20 py-1.5 text-xs font-mono bg-zinc-950 border border-zinc-800 text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-500"
+            />
+            <div className="absolute right-2 flex items-center gap-1.5">
+              {totalEntries > 0 && (
+                <span className="text-[11px] font-mono text-zinc-500">
+                  {searchQuery.trim()
+                    ? `${visibleEntries.length}/${totalEntries}`
+                    : `${totalEntries}`}
+                </span>
+              )}
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="p-0.5 text-zinc-500 hover:text-zinc-200"
+                  title="Clear search"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
             </div>
           </div>
-        )}
+        </div>
 
         {/* Directory listing */}
         <div className="flex-1 overflow-y-auto divide-y divide-zinc-900">
@@ -251,36 +313,119 @@ export function MavenPage({ selectedProfileSlug, jobs }: MavenPageProps) {
           )}
           {browseQuery.error && (
             <div className="p-4 text-xs text-amber-400">
-              Live tree browse unavailable for this repository/path ({(browseQuery.error as Error).message}). Use the manual GAV loader below for standard Maven repos (Fabric / NeoForge).
+              Live tree browse unavailable for this repository/path ({(browseQuery.error as Error).message}). You can still use the manual GAV loader below.
             </div>
           )}
-          {browseQuery.data?.entries.map((entry) => (
-            <div
-              key={entry.path}
-              className="px-4 py-2 flex items-center justify-between text-xs hover:bg-zinc-900/50"
-            >
-              {entry.entry_type === 'directory' ? (
-                <button
-                  type="button"
-                  onClick={() => handleBrowseDir(entry.path)}
-                  className="flex items-center gap-2 font-mono text-zinc-200 hover:text-emerald-300 text-left"
-                >
-                  <Folder className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                  <span>{entry.name}/</span>
-                </button>
-              ) : (
-                <div className="flex items-center gap-2 font-mono text-zinc-400">
-                  <FileArchive className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                  <span>{entry.name}</span>
-                </div>
-              )}
-              {entry.content_length != null && (
-                <span className="font-mono text-[11px] text-zinc-600">
-                  {(entry.content_length / 1024).toFixed(1)} KB
-                </span>
-              )}
+          {!browseQuery.isLoading && !browseQuery.error && visibleEntries.length === 0 && (
+            <div className="p-4 text-xs text-zinc-500">
+              {searchQuery.trim()
+                ? `No entries matching "${searchQuery.trim()}".`
+                : 'This directory is empty.'}
             </div>
-          ))}
+          )}
+          {visibleEntries.map((entry) => {
+            const isVersionDir = Boolean(currentArtifact && entry.entry_type === 'directory');
+            const gavKey = currentArtifact
+              ? `${currentArtifact.group}:${currentArtifact.artifact}:${entry.name}`
+              : null;
+            const liveJob = gavKey ? activeJobByKey.get(gavKey) : undefined;
+            const indexedSrc = gavKey ? indexedSourceByKey.get(gavKey) : undefined;
+            const isLatest =
+              isVersionDir &&
+              versionsQuery.data?.latest !== null &&
+              versionsQuery.data?.latest === entry.name;
+
+            return (
+              <div
+                key={entry.path}
+                className="px-4 py-2 flex items-center justify-between gap-3 text-xs hover:bg-zinc-900/50"
+              >
+                {entry.entry_type === 'directory' ? (
+                  <button
+                    type="button"
+                    onClick={() => handleBrowseDir(entry.path)}
+                    className="flex items-center gap-2 font-mono text-zinc-200 hover:text-emerald-300 text-left min-w-0 truncate"
+                  >
+                    <Folder className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span className="truncate">{entry.name}/</span>
+                    {isLatest && (
+                      <span className="px-1.5 py-0.2 text-[10px] bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 shrink-0">
+                        latest
+                      </span>
+                    )}
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2 font-mono text-zinc-400 min-w-0 truncate">
+                    <FileArchive className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    <span className="truncate">{entry.name}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {isVersionDir && currentArtifact && (
+                    <>
+                      {liveJob ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="font-mono text-[11px] text-amber-300">
+                            {liveJob.progress_pct}%
+                          </span>
+                          <button
+                            type="button"
+                            disabled={cancelJobMutation.isPending}
+                            onClick={() => cancelJobMutation.mutate(liveJob.id)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+                            title="Stop indexing job"
+                          >
+                            <Square className="w-2.5 h-2.5 fill-current" /> Stop
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={loadMutation.isPending}
+                          onClick={() =>
+                            loadMutation.mutate({
+                              repository_name: selectedRepo,
+                              group_id: currentArtifact.group,
+                              artifact_id: currentArtifact.artifact,
+                              version: entry.name,
+                              profile_slugs: selectedProfileSlug ? [selectedProfileSlug] : [],
+                            })
+                          }
+                          className={
+                            indexedSrc && indexedSrc.status === 'ready'
+                              ? 'inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 hover:border-emerald-400 disabled:opacity-40'
+                              : 'inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono bg-zinc-950 border border-zinc-700 text-zinc-200 hover:border-emerald-500 hover:text-emerald-300 disabled:opacity-40'
+                          }
+                          title={
+                            indexedSrc && indexedSrc.status === 'ready'
+                              ? `Already indexed (${indexedSrc.symbol_count.toLocaleString()} symbols) — click to attach or refresh`
+                              : `Download & index ${currentArtifact.group}:${currentArtifact.artifact}:${entry.name}`
+                          }
+                        >
+                          {indexedSrc && indexedSrc.status === 'ready' ? (
+                            <>
+                              <Check className="w-2.5 h-2.5" /> Indexed
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-2.5 h-2.5" /> Download
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  {entry.content_length != null && (
+                    <span className="font-mono text-[11px] text-zinc-600">
+                      {(entry.content_length / 1024).toFixed(1)} KB
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
 
         {/* Manual GAV Loader */}

@@ -630,15 +630,19 @@ async fn run_remote_maven_job(
     let base_gav_url = format!(
         "{}/{}/{}/{}",
         maven::repo_root_url(&repo),
-        group_path,
-        artifact,
-        version
+        maven::encode_url_path_segments(&group_path),
+        urlencoding::encode(artifact),
+        urlencoding::encode(&version)
     );
-    let sources_url = format!("{base_gav_url}/{artifact}-{version}-sources.jar");
-    let binary_url = format!("{base_gav_url}/{artifact}-{version}.jar");
+    let sources_filename = format!("{artifact}-{version}-sources.jar");
+    let binary_filename = format!("{artifact}-{version}.jar");
+    let sources_url = format!("{base_gav_url}/{}", urlencoding::encode(&sources_filename));
+    let binary_url = format!("{base_gav_url}/{}", urlencoding::encode(&binary_filename));
 
-    let sources_path = cache_dir.join(format!("{artifact}-{version}-sources.jar"));
-    let binary_path = cache_dir.join(format!("{artifact}-{version}.jar"));
+    let sources_path = cache_dir.join(&sources_filename);
+    let binary_path = cache_dir.join(&binary_filename);
+    let sources_tmp = cache_dir.join(format!("{sources_filename}.dl"));
+    let binary_tmp = cache_dir.join(format!("{binary_filename}.dl"));
 
     report_progress(
         api_http,
@@ -652,21 +656,24 @@ async fn run_remote_maven_job(
     )
     .await?;
 
-    let has_sources = maven::download_optional_file(dl_http, &repo, &sources_url, &sources_path).await?;
-    let has_binary = maven::download_optional_file(dl_http, &repo, &binary_url, &binary_path).await?;
+    let mut has_sources =
+        maven::download_optional_file(dl_http, &repo, &sources_url, &sources_tmp).await?;
+    let has_binary =
+        maven::download_optional_file(dl_http, &repo, &binary_url, &binary_tmp).await?;
 
     if !has_sources && !has_binary {
         bail!("neither -sources.jar nor .jar found for {origin}:{version} at {base_gav_url}");
     }
 
     let mut hasher = Sha256::new();
+    hasher.update(b"jij-v2:");
     if has_sources {
-        let b = tokio::fs::read(&sources_path).await?;
+        let b = tokio::fs::read(&sources_tmp).await?;
         hasher.update(b"sources:");
         hasher.update(&b);
     }
     if has_binary {
-        let b = tokio::fs::read(&binary_path).await?;
+        let b = tokio::fs::read(&binary_tmp).await?;
         hasher.update(b"binary:");
         hasher.update(&b);
     }
@@ -677,6 +684,8 @@ async fn run_remote_maven_job(
         && prev.status == "ready"
         && prev.sha256 == combined_sha
     {
+        let _ = tokio::fs::remove_file(&sources_tmp).await;
+        let _ = tokio::fs::remove_file(&binary_tmp).await;
         complete_job(
             api_http,
             server,
@@ -692,6 +701,49 @@ async fn run_remote_maven_job(
         )
         .await?;
         return Ok(());
+    }
+
+    if has_sources {
+        tokio::fs::rename(&sources_tmp, &sources_path).await?;
+    } else {
+        let _ = tokio::fs::remove_file(&sources_tmp).await;
+    }
+    if has_binary {
+        tokio::fs::rename(&binary_tmp, &binary_path).await?;
+    } else {
+        let _ = tokio::fs::remove_file(&binary_tmp).await;
+    }
+
+    if has_binary {
+        let enriched = maven::enrich_jij_sources_jar(
+            dl_http,
+            &repo,
+            req.group_id.trim(),
+            artifact,
+            &version,
+            &binary_path,
+            &sources_path,
+            has_sources,
+            cancel,
+        )
+        .await?;
+        if enriched.bundled_count > 0 {
+            has_sources = true;
+            report_progress(
+                api_http,
+                server,
+                token,
+                job_id,
+                progress,
+                cancel,
+                40,
+                format!(
+                    "Bundled {} nested Jar-in-Jar source archives for {origin}:{version} on '{worker_id}'",
+                    enriched.bundled_count
+                ),
+            )
+            .await?;
+        }
     }
 
     report_progress(

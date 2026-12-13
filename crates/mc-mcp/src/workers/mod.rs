@@ -655,26 +655,32 @@ fn infer_source_key_from_job(job: &JobRecord) -> Option<(String, String, String)
     }
 }
 
-/// Read a UTF-8 text entry from a ZIP/JAR file on disk.
-pub fn read_zip_entry_string(jar_path: &Path, entry_path: &str) -> Result<Option<String>> {
-    let file = std::fs::File::open(jar_path)
-        .with_context(|| format!("failed to open archive {}", jar_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .with_context(|| format!("failed to read zip archive {}", jar_path.display()))?;
-
+/// Returns true if an archive entry path points to a nested Jar-in-Jar archive
+/// (Fabric `META-INF/jars/*.jar` or NeoForge `META-INF/jarjar/*.jar`).
+pub fn is_nested_jar_entry(entry_path: &str) -> bool {
     let normalized = entry_path.trim_start_matches('/');
-    match archive.by_name(normalized) {
-        Ok(mut entry) => {
-            let mut s = String::new();
-            entry.read_to_string(&mut s)?;
-            Ok(Some(s))
-        }
-        Err(zip::result::ZipError::FileNotFound) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    normalized.ends_with(".jar")
+        && (normalized.starts_with("META-INF/jars/")
+            || normalized.starts_with("META-INF/jarjar/"))
 }
 
-/// Read raw bytes of an entry from a ZIP/JAR file on disk.
+pub const MAX_NESTED_JAR_DEPTH: usize = 4;
+
+/// Read a UTF-8 text entry from a ZIP/JAR file on disk, supporting both explicit
+/// `nested.jar!/inner/path` syntax and recursive fallback lookup inside Jar-in-Jar
+/// archives (`META-INF/jars/*.jar` and `META-INF/jarjar/*.jar`).
+pub fn read_zip_entry_string(jar_path: &Path, entry_path: &str) -> Result<Option<String>> {
+    let Some(bytes) = read_zip_entry_bytes(jar_path, entry_path)? else {
+        return Ok(None);
+    };
+    let s = String::from_utf8(bytes)
+        .with_context(|| format!("entry '{}' in {} is not valid UTF-8", entry_path, jar_path.display()))?;
+    Ok(Some(s))
+}
+
+/// Read raw bytes of an entry from a ZIP/JAR file on disk, supporting both explicit
+/// `nested.jar!/inner/path` syntax and recursive fallback lookup inside Jar-in-Jar
+/// archives (`META-INF/jars/*.jar` and `META-INF/jarjar/*.jar`).
 pub fn read_zip_entry_bytes(jar_path: &Path, entry_path: &str) -> Result<Option<Vec<u8>>> {
     let file = std::fs::File::open(jar_path)
         .with_context(|| format!("failed to open archive {}", jar_path.display()))?;
@@ -682,15 +688,87 @@ pub fn read_zip_entry_bytes(jar_path: &Path, entry_path: &str) -> Result<Option<
         .with_context(|| format!("failed to read zip archive {}", jar_path.display()))?;
 
     let normalized = entry_path.trim_start_matches('/');
+    read_zip_entry_bytes_from_archive(&mut archive, normalized, 0)
+}
+
+fn read_zip_entry_bytes_from_archive<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    entry_path: &str,
+    depth: usize,
+) -> Result<Option<Vec<u8>>> {
+    let normalized = entry_path.trim_start_matches('/');
+
+    // 1. Direct nested path syntax: `META-INF/jars/foo.jar!/com/example/Foo.java`
+    if let Some((outer_jar, inner_path)) = normalized.split_once("!/") {
+        if depth >= MAX_NESTED_JAR_DEPTH {
+            return Ok(None);
+        }
+        let nested_bytes = match archive.by_name(outer_jar) {
+            Ok(mut entry) => {
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                entry.read_to_end(&mut buf)?;
+                buf
+            }
+            Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut nested_archive = match zip::ZipArchive::new(std::io::Cursor::new(nested_bytes)) {
+            Ok(a) => a,
+            Err(_) => return Ok(None),
+        };
+        return read_zip_entry_bytes_from_archive(&mut nested_archive, inner_path, depth + 1);
+    }
+
+    // 2. Direct top-level lookup (fast path)
     match archive.by_name(normalized) {
         Ok(mut entry) => {
             let mut buf = Vec::with_capacity(entry.size() as usize);
             entry.read_to_end(&mut buf)?;
-            Ok(Some(buf))
+            return Ok(Some(buf));
         }
-        Err(zip::result::ZipError::FileNotFound) => Ok(None),
-        Err(e) => Err(e.into()),
+        Err(zip::result::ZipError::FileNotFound) => {}
+        Err(e) => return Err(e.into()),
     }
+
+    // 3. Fallback: recursively search nested Jar-in-Jar entries (`META-INF/jars/*.jar`, `META-INF/jarjar/*.jar`)
+    if depth >= MAX_NESTED_JAR_DEPTH {
+        return Ok(None);
+    }
+
+    let nested_names: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            let entry = archive.by_index(i).ok()?;
+            if entry.is_dir() {
+                return None;
+            }
+            let name = entry.name();
+            if is_nested_jar_entry(name) {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for nested_name in nested_names {
+        let Ok(mut entry) = archive.by_name(&nested_name) else {
+            continue;
+        };
+        let mut nested_bytes = Vec::with_capacity(entry.size() as usize);
+        if entry.read_to_end(&mut nested_bytes).is_err() {
+            continue;
+        }
+        let Ok(mut nested_archive) = zip::ZipArchive::new(std::io::Cursor::new(nested_bytes)) else {
+            continue;
+        };
+        if let Ok(Some(found)) =
+            read_zip_entry_bytes_from_archive(&mut nested_archive, normalized, depth + 1)
+        {
+            return Ok(Some(found));
+        }
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]
