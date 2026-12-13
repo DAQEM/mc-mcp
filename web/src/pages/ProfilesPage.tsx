@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Switch from '@radix-ui/react-switch';
 import * as Tabs from '@radix-ui/react-tabs';
-import { Plus, Trash2, Copy, Check, Star, Terminal, X } from 'lucide-react';
+import { Plus, Trash2, Copy, CopyPlus, Check, Star, Terminal, X } from 'lucide-react';
 import { api, type Profile, type SourceRecord } from '../api/client';
 
 interface ProfilesPageProps {
@@ -14,6 +14,7 @@ interface ProfilesPageProps {
 export function ProfilesPage({ selectedSlug, onSelectSlug }: ProfilesPageProps) {
   const qc = useQueryClient();
   const [createOpen, setCreateOpen] = useState(false);
+  const [cloneOpen, setCloneOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [slugInput, setSlugInput] = useState('');
@@ -21,6 +22,13 @@ export function ProfilesPage({ selectedSlug, onSelectSlug }: ProfilesPageProps) 
   const [mcVerInput, setMcVerInput] = useState('26.4');
   const [isDefaultInput, setIsDefaultInput] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const [cloneSlugInput, setCloneSlugInput] = useState('');
+  const [cloneNameInput, setCloneNameInput] = useState('');
+  const [cloneMcVerInput, setCloneMcVerInput] = useState('');
+  const [cloneIsDefaultInput, setCloneIsDefaultInput] = useState(false);
+  const [cloneIncludeWorkspace, setCloneIncludeWorkspace] = useState(false);
+  const [cloneFormError, setCloneFormError] = useState<string | null>(null);
 
   const profilesQuery = useQuery({
     queryKey: ['profiles'],
@@ -59,6 +67,37 @@ export function ProfilesPage({ selectedSlug, onSelectSlug }: ProfilesPageProps) 
     },
     onError: (err: Error) => setFormError(err.message),
   });
+
+  const cloneMutation = useMutation({
+    mutationFn: () => {
+      if (!activeProfile) throw new Error('No profile selected');
+      return api.cloneProfile(activeProfile.slug, {
+        slug: cloneSlugInput.trim(),
+        display_name: cloneNameInput.trim(),
+        mc_version: cloneMcVerInput.trim() || undefined,
+        is_default: cloneIsDefaultInput,
+        include_workspace_sources: cloneIncludeWorkspace,
+      });
+    },
+    onSuccess: (created) => {
+      qc.invalidateQueries({ queryKey: ['profiles'] });
+      onSelectSlug(created.slug);
+      setCloneOpen(false);
+      setCloneFormError(null);
+    },
+    onError: (err: Error) => setCloneFormError(err.message),
+  });
+
+  const openCloneDialog = () => {
+    if (!activeProfile) return;
+    setCloneSlugInput(`${activeProfile.slug}-copy`);
+    setCloneNameInput(`${activeProfile.display_name} (Copy)`);
+    setCloneMcVerInput(activeProfile.mc_version);
+    setCloneIsDefaultInput(false);
+    setCloneIncludeWorkspace(false);
+    setCloneFormError(null);
+    setCloneOpen(true);
+  };
 
   const setDefaultMutation = useMutation({
     mutationFn: (slug: string) => api.updateProfile(slug, { is_default: true }),
@@ -190,6 +229,15 @@ export function ProfilesPage({ selectedSlug, onSelectSlug }: ProfilesPageProps) 
               </div>
 
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={openCloneDialog}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs bg-zinc-900 border border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                  title="Clone this profile and its attached sources"
+                >
+                  <CopyPlus className="w-3.5 h-3.5 text-emerald-400" />
+                  Clone
+                </button>
                 <button
                   type="button"
                   onClick={() => setConfigOpen(true)}
@@ -430,6 +478,110 @@ export function ProfilesPage({ selectedSlug, onSelectSlug }: ProfilesPageProps) 
                 </button>
               </div>
             </form>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Clone Profile Modal */}
+      <Dialog.Root open={cloneOpen} onOpenChange={setCloneOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 bg-black/70 z-50" />
+          <Dialog.Content className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-full max-w-md bg-zinc-950 border border-zinc-800 p-5">
+            <div className="flex items-center justify-between mb-3">
+              <Dialog.Title className="text-sm font-semibold text-zinc-100">
+                Clone Profile
+              </Dialog.Title>
+              <Dialog.Close className="text-zinc-500 hover:text-zinc-200">
+                <X className="w-4 h-4" />
+              </Dialog.Close>
+            </div>
+            {activeProfile && (() => {
+              const workspaceCount = activeProfile.sources.filter(
+                (s) => s.tier === 'workspace',
+              ).length;
+              const nonWorkspaceCount = activeProfile.sources.length - workspaceCount;
+              const copyCount = cloneIncludeWorkspace
+                ? activeProfile.sources.length
+                : nonWorkspaceCount;
+              return (
+                <form
+                  className="space-y-3"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    cloneMutation.mutate();
+                  }}
+                >
+                  <p className="text-xs text-zinc-400">
+                    Cloning{' '}
+                    <span className="font-mono text-zinc-200">{activeProfile.slug}</span> — will
+                    copy{' '}
+                    <span className="font-mono text-emerald-300">{copyCount}</span> attached{' '}
+                    {copyCount === 1 ? 'source' : 'sources'} and Knot config.
+                  </p>
+                  <div>
+                    <label className="block text-xs text-zinc-400 mb-1">New Profile Slug</label>
+                    <input
+                      required
+                      value={cloneSlugInput}
+                      onChange={(e) => setCloneSlugInput(e.target.value)}
+                      placeholder="next-mod-26-4"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-zinc-900 border border-zinc-800 text-zinc-100 focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-zinc-400 mb-1">Display Name</label>
+                    <input
+                      required
+                      value={cloneNameInput}
+                      onChange={(e) => setCloneNameInput(e.target.value)}
+                      placeholder="Next Mod (MC 26.4)"
+                      className="w-full px-2.5 py-1.5 text-xs bg-zinc-900 border border-zinc-800 text-zinc-100 focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-zinc-400 mb-1">Minecraft Version</label>
+                    <input
+                      required
+                      value={cloneMcVerInput}
+                      onChange={(e) => setCloneMcVerInput(e.target.value)}
+                      placeholder="26.4"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-zinc-900 border border-zinc-800 text-zinc-100 focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  {workspaceCount > 0 && (
+                    <label className="flex items-center gap-2 text-xs text-zinc-300">
+                      <input
+                        type="checkbox"
+                        checked={cloneIncludeWorkspace}
+                        onChange={(e) => setCloneIncludeWorkspace(e.target.checked)}
+                      />
+                      Include workspace sources ({workspaceCount})
+                    </label>
+                  )}
+                  <label className="flex items-center gap-2 text-xs text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={cloneIsDefaultInput}
+                      onChange={(e) => setCloneIsDefaultInput(e.target.checked)}
+                    />
+                    Set as default MCP profile
+                  </label>
+                  {cloneFormError && <p className="text-xs text-rose-400">{cloneFormError}</p>}
+                  <div className="flex justify-end gap-2 pt-2">
+                    <Dialog.Close className="px-3 py-1.5 text-xs border border-zinc-800 text-zinc-400 hover:text-zinc-200">
+                      Cancel
+                    </Dialog.Close>
+                    <button
+                      type="submit"
+                      disabled={cloneMutation.isPending}
+                      className="px-3 py-1.5 text-xs bg-emerald-600 text-zinc-950 font-medium hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      Clone Profile
+                    </button>
+                  </div>
+                </form>
+              );
+            })()}
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>

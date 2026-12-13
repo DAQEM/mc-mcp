@@ -302,6 +302,7 @@ export interface ApiTokenRecord {
   id: number;
   name: string;
   token_prefix: string;
+  token: string | null;
   scopes: string[];
   last_used_at: string | null;
   created_at: string;
@@ -334,6 +335,20 @@ export const api = {
     }),
   deleteProfile: (slug: string) =>
     apiFetch<void>(`/api/profiles/${encodeURIComponent(slug)}`, { method: 'DELETE' }),
+  cloneProfile: (
+    sourceSlug: string,
+    body: {
+      slug: string;
+      display_name: string;
+      mc_version?: string;
+      is_default?: boolean;
+      include_workspace_sources?: boolean;
+    },
+  ) =>
+    apiFetch<Profile>(`/api/profiles/${encodeURIComponent(sourceSlug)}/clone`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   setProfileSources: (
     slug: string,
     sources: { source_id: number; priority: number }[],

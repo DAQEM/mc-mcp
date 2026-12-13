@@ -282,6 +282,8 @@ pub struct ApiTokenRecord {
     pub id: i32,
     pub name: String,
     pub token_prefix: String,
+    #[serde(default)]
+    pub token: Option<String>,
     pub scopes: serde_json::Value,
     pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,

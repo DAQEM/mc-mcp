@@ -273,6 +273,95 @@ pub async fn delete_profile(pool: &PgPool, slug: &str) -> Result<bool> {
     Ok(res.rows_affected() > 0)
 }
 
+pub async fn clone_profile(
+    pool: &PgPool,
+    source_slug: &str,
+    new_slug: &str,
+    display_name: &str,
+    mc_version: Option<&str>,
+    is_default: bool,
+    include_workspace_sources: bool,
+) -> Result<Option<ProfileWithSources>> {
+    let mut tx = pool.begin().await?;
+
+    let src = sqlx::query_as::<_, ProfileRow>(
+        r#"
+        SELECT id, slug, display_name, mc_version, is_default, knot_config, created_at, updated_at
+        FROM profiles
+        WHERE slug = $1
+        "#,
+    )
+    .bind(source_slug)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(src) = src else {
+        return Ok(None);
+    };
+
+    if is_default {
+        sqlx::query("UPDATE profiles SET is_default = FALSE WHERE is_default = TRUE")
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let resolved_mc_version = mc_version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&src.mc_version);
+
+    let row = sqlx::query_as::<_, ProfileRow>(
+        r#"
+        INSERT INTO profiles (slug, display_name, mc_version, is_default, knot_config)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id, slug, display_name, mc_version, is_default, knot_config, created_at, updated_at
+        "#,
+    )
+    .bind(new_slug)
+    .bind(display_name)
+    .bind(resolved_mc_version)
+    .bind(is_default)
+    .bind(&src.knot_config)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if include_workspace_sources {
+        sqlx::query(
+            r#"
+            INSERT INTO profile_sources (profile_id, source_id, priority)
+            SELECT $1, source_id, priority
+            FROM profile_sources
+            WHERE profile_id = $2
+            ON CONFLICT DO NOTHING
+            "#,
+        )
+        .bind(row.id)
+        .bind(src.id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"
+            INSERT INTO profile_sources (profile_id, source_id, priority)
+            SELECT $1, ps.source_id, ps.priority
+            FROM profile_sources ps
+            JOIN sources s ON s.id = ps.source_id
+            WHERE ps.profile_id = $2 AND s.tier != 'workspace'
+            ON CONFLICT DO NOTHING
+            "#,
+        )
+        .bind(row.id)
+        .bind(src.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    let profile: ProfileRecord = row.into();
+    let sources = get_profile_sources(pool, profile.id).await?;
+    Ok(Some(ProfileWithSources { profile, sources }))
+}
+
 pub async fn set_profile_sources(
     pool: &PgPool,
     profile_id: i32,

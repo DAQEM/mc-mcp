@@ -117,6 +117,7 @@ pub fn build_api_router(state: AppState) -> Router {
                 .patch(profiles::update_profile)
                 .delete(profiles::delete_profile),
         )
+        .route("/profiles/{slug}/clone", post(profiles::clone_profile))
         .route(
             "/profiles/{slug}/sources",
             put(profiles::set_profile_sources),

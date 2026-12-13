@@ -25,6 +25,7 @@ export function SettingsPage({ jobs, authMe, oidcProviderName = 'OIDC' }: Settin
   const [scopes, setScopes] = useState<string[]>(['mcp', 'api', 'sync']);
   const [createdSecret, setCreatedSecret] = useState<string | null>(null);
   const [copiedSecret, setCopiedSecret] = useState(false);
+  const [copiedTokenId, setCopiedTokenId] = useState<number | null>(null);
 
   const reposQuery = useQuery({
     queryKey: ['repositories'],
@@ -245,7 +246,7 @@ export function SettingsPage({ jobs, authMe, oidcProviderName = 'OIDC' }: Settin
         {createdSecret && (
           <div className="p-3 border border-emerald-500/40 bg-emerald-950/20 text-xs space-y-1.5">
             <div className="text-emerald-300 font-medium">
-              Copy this token now — it will not be displayed again:
+              Token created — you can also copy it anytime from the list below:
             </div>
             <div className="flex items-center gap-2">
               <code className="flex-1 p-1.5 bg-zinc-950 border border-zinc-800 font-mono text-zinc-100 break-all">
@@ -329,15 +330,46 @@ export function SettingsPage({ jobs, authMe, oidcProviderName = 'OIDC' }: Settin
                     )}
                   </td>
                   <td className="py-2 px-3 text-right">
-                    {!t.revoked_at && (
-                      <button
-                        type="button"
-                        onClick={() => revokeTokenMutation.mutate(t.id)}
-                        className="text-rose-400 hover:underline font-sans"
-                      >
-                        Revoke
-                      </button>
-                    )}
+                    <div className="inline-flex items-center gap-2 font-sans">
+                      {t.token ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(t.token!);
+                            setCopiedTokenId(t.id);
+                            setTimeout(() => setCopiedTokenId((curr) => (curr === t.id ? null : curr)), 1500);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] border border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                          title="Copy full API token"
+                        >
+                          {copiedTokenId === t.id ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-400" /> Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" /> Copy
+                            </>
+                          )}
+                        </button>
+                      ) : (
+                        <span
+                          className="text-[11px] text-zinc-600"
+                          title="Created before key copying was enabled — generate a new token to copy it"
+                        >
+                          legacy
+                        </span>
+                      )}
+                      {!t.revoked_at && (
+                        <button
+                          type="button"
+                          onClick={() => revokeTokenMutation.mutate(t.id)}
+                          className="text-rose-400 hover:underline"
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}

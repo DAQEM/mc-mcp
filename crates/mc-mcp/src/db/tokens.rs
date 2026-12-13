@@ -10,6 +10,7 @@ struct TokenRow {
     id: i32,
     name: String,
     token_prefix: String,
+    raw_token: Option<String>,
     scopes: serde_json::Value,
     last_used_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
@@ -22,6 +23,7 @@ impl From<TokenRow> for ApiTokenRecord {
             id: r.id,
             name: r.name,
             token_prefix: r.token_prefix,
+            token: r.raw_token,
             scopes: r.scopes,
             last_used_at: r.last_used_at,
             created_at: r.created_at,
@@ -44,14 +46,15 @@ pub async fn create_token(
 
     let row = sqlx::query_as::<_, TokenRow>(
         r#"
-        INSERT INTO api_tokens (name, token_prefix, token_hash, scopes)
-        VALUES ($1, $2, $3, $4)
-        RETURNING id, name, token_prefix, scopes, last_used_at, created_at, revoked_at
+        INSERT INTO api_tokens (name, token_prefix, token_hash, raw_token, scopes)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id, name, token_prefix, raw_token, scopes, last_used_at, created_at, revoked_at
         "#,
     )
     .bind(name)
     .bind(&prefix)
     .bind(&hash)
+    .bind(&raw_secret)
     .bind(&scopes_json)
     .fetch_one(pool)
     .await?;
@@ -67,7 +70,7 @@ pub async fn verify_token(
     let hash = sha256_hex(raw_token.as_bytes());
     let row = sqlx::query_as::<_, TokenRow>(
         r#"
-        SELECT id, name, token_prefix, scopes, last_used_at, created_at, revoked_at
+        SELECT id, name, token_prefix, raw_token, scopes, last_used_at, created_at, revoked_at
         FROM api_tokens
         WHERE token_hash = $1 AND revoked_at IS NULL
         "#,
@@ -101,7 +104,7 @@ pub async fn verify_token(
 pub async fn list_tokens(pool: &PgPool) -> Result<Vec<ApiTokenRecord>> {
     let rows = sqlx::query_as::<_, TokenRow>(
         r#"
-        SELECT id, name, token_prefix, scopes, last_used_at, created_at, revoked_at
+        SELECT id, name, token_prefix, raw_token, scopes, last_used_at, created_at, revoked_at
         FROM api_tokens
         ORDER BY created_at DESC
         "#,

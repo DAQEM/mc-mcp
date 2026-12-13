@@ -102,10 +102,47 @@ async fn migrations_and_priority_shadowing_work() {
         Some("Uncommitted workspace version")
     );
 
-    // Token creation, verification, and revocation
+    // Clone profile (excluding workspace sources, and including workspace sources)
+    let clone_no_ws_slug = format!("{slug}-clone-no-ws");
+    let cloned_no_ws = db::profiles::clone_profile(
+        &pool,
+        &slug,
+        &clone_no_ws_slug,
+        "Test M1 Clone No WS",
+        None,
+        false,
+        false,
+    )
+    .await
+    .expect("clone profile without workspace")
+    .expect("source profile exists");
+    assert_eq!(cloned_no_ws.profile.mc_version, "26.4");
+    assert_eq!(cloned_no_ws.sources.len(), 1);
+    assert_eq!(cloned_no_ws.sources[0].source_id, maven_src.id);
+
+    let clone_all_slug = format!("{slug}-clone-all");
+    let cloned_all = db::profiles::clone_profile(
+        &pool,
+        &slug,
+        &clone_all_slug,
+        "Test M1 Clone All",
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("clone profile with workspace")
+    .expect("source profile exists");
+    assert_eq!(cloned_all.sources.len(), 2);
+
+    // Token creation, plaintext retrieval, verification, and revocation
     let (tok_rec, raw) = db::tokens::create_token(&pool, "m1-test", &["mcp".into()])
         .await
         .expect("create token");
+    assert_eq!(tok_rec.token.as_deref(), Some(raw.as_str()));
+    let listed = db::tokens::list_tokens(&pool).await.expect("list tokens");
+    let found = listed.iter().find(|t| t.id == tok_rec.id).expect("token listed");
+    assert_eq!(found.token.as_deref(), Some(raw.as_str()));
     let verified = db::tokens::verify_token(&pool, &raw, "mcp")
         .await
         .expect("verify token");
@@ -123,6 +160,12 @@ async fn migrations_and_priority_shadowing_work() {
     );
 
     // Clean up test rows
+    db::profiles::delete_profile(&pool, &clone_no_ws_slug)
+        .await
+        .expect("delete cloned no-ws profile");
+    db::profiles::delete_profile(&pool, &clone_all_slug)
+        .await
+        .expect("delete cloned all profile");
     db::profiles::delete_profile(&pool, &slug).await.expect("delete profile");
     db::sources::delete_source(&pool, maven_src.id).await.expect("delete maven");
     db::sources::delete_source(&pool, ws_src.id).await.expect("delete ws");

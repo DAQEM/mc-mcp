@@ -26,6 +26,21 @@ pub struct UpdateProfileBody {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CloneProfileBody {
+    pub slug: String,
+    pub display_name: String,
+    pub mc_version: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default = "default_true")]
+    pub include_workspace_sources: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SourceAttachmentInput {
     pub source_id: i32,
     pub priority: i32,
@@ -117,6 +132,41 @@ pub async fn delete_profile(
     } else {
         Err(ApiError::not_found(format!("profile '{slug}' not found")))
     }
+}
+
+pub async fn clone_profile(
+    State(state): State<AppState>,
+    Path(source_slug): Path<String>,
+    Json(body): Json<CloneProfileBody>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let new_slug = body.slug.trim();
+    if new_slug.is_empty()
+        || !new_slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ApiError::bad_request(
+            "slug must be non-empty and contain only URL-safe characters (a-z, 0-9, -, _)",
+        ));
+    }
+    if body.display_name.trim().is_empty() {
+        return Err(ApiError::bad_request("display_name is required"));
+    }
+    let cloned = profiles::clone_profile(
+        &state.pool,
+        &source_slug,
+        new_slug,
+        body.display_name.trim(),
+        body.mc_version.as_deref(),
+        body.is_default,
+        body.include_workspace_sources,
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found(format!("profile '{source_slug}' not found")))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(cloned).map_err(|e| ApiError::internal(e.to_string()))?),
+    ))
 }
 
 pub async fn set_profile_sources(

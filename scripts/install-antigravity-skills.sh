@@ -9,8 +9,9 @@ mkdir -p "$DEST_DIR"
 
 for skill_dir in "$SRC_DIR"/*/; do
     skill="$(basename "$skill_dir")"
-    ln -sfn "$SRC_DIR/$skill" "$DEST_DIR/$skill"
-    echo "Linked $skill -> $DEST_DIR/$skill"
+    rm -rf "$DEST_DIR/$skill"
+    cp -R "$SRC_DIR/$skill" "$DEST_DIR/$skill"
+    echo "Installed $skill -> $DEST_DIR/$skill"
 done
 
 echo "Done. Antigravity will now discover all skills across all workspaces."
