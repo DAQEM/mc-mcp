@@ -45,20 +45,24 @@ Follow this deterministic 6-phase workflow. **Never guess Minecraft, Fabric, Neo
 
 ---
 
-## Phase 2: Bump Build System, Dependencies & Loader Metadata
+## Phase 2: Bump Build System, Dependencies, CI & Loader Metadata
 
-Follow [references/gradle-and-loader-checklist.md](./references/gradle-and-loader-checklist.md):
+Follow [references/gradle-and-loader-checklist.md](./references/gradle-and-loader-checklist.md) and [references/changelog-and-ci.md](./references/changelog-and-ci.md):
 
 1. Update `gradle.properties` (and `gradle/libs.versions.toml` if used):
    - `minecraft_version`, `neo_form_version`, `fabric_loader_version`, `fabric_version`, `neoforge_version`
    - Upstream ecosystem versions (`knot`, `uilib`, `yamlconfig`, `arc`, etc.)
-   - Mod version if following a `<mc_ver>` version scheme.
-2. Update Gradle wrapper and plugin versions (`fabric-loom`, `net.neoforged.moddev`, `architectury` if used) if `<to_mc>` requires newer plugins.
-3. Update loader metadata & mixin configs:
+   - Publishing properties: bump `version` to an untagged release version (matching the repo's versioning scheme—never reuse an existing git tag), and update `supported_minecraft_versions` to `<to_mc>`.
+2. Update Gradle wrapper and plugin versions (`fabric-loom`, `net.neoforged.moddev`, `mod-publish-plugin`, `architectury` if used) if `<to_mc>` requires newer plugins.
+3. Update GitHub Actions workflows (`.github/workflows/`):
+   - Release/publish workflow (`publish.yml`): update `on.push.branches` to `[ "<to_mc>" ]` and verify `java-version`.
+   - Test/CI workflow (`test.yml`): update `on.push.branches` to `[ "<to_mc>-dev" ]` and verify `java-version`.
+   - Update any other workflows containing hardcoded `<from_mc>` branch names or MC/Java versions.
+4. Update loader metadata & mixin configs:
    - `fabric/src/main/resources/fabric.mod.json` (and `testmod-fabric` if present): `"minecraft"`, `"fabricloader"`, dependency bounds.
    - `neoforge/src/main/resources/META-INF/neoforge.mods.toml` (and `testmod-neoforge`): `minecraft` and `neoforge` version ranges.
    - `*.mixins.json`: verify `"compatibilityLevel": "JAVA_25"` (or target JDK).
-4. If `<repo>/mc-test/config.yaml` exists, update `mc_version` and `launcher.loader_extra_mods` / `fabric_loader_version` / `neoforge_version` to `<to_mc>`.
+5. If `<repo>/mc-test/config.yaml` exists, update `mc_version` and `launcher.loader_extra_mods` / `fabric_loader_version` / `neoforge_version` to `<to_mc>`.
 
 ---
 
@@ -133,11 +137,19 @@ When any tier fails:
 
 ---
 
-## Phase 6: Final Parity & Cleanliness Gate
+## Phase 6: Changelog, Final Parity & Cleanliness Gate
 
 Before concluding:
-1. `mc-mcp` `validate_hooks()` reports `0` errors and `resolve_knot_modules()` reports full Fabric/NeoForge parity.
-2. `./gradlew build --no-daemon` succeeds cleanly.
-3. `mc-test audit` (both loaders, server + client) and `mc-test run` (`gradle_dev` and `production`, if configured) pass with `0` failed cases and `0` unexpected Log4j2 errors.
-4. Check `git -C <repo> status --short` to ensure no stray test output directories (`mc-test-results/`) or temporary files were left untracked, and verify no lingering Minecraft JVMs (`pgrep -af mc.test.rpc.port`).
-5. Summarize all version bumps, API/Mixin/AW/AT/resource changes made, and test results.
+1. **Create or update `CHANGELOG.md`** following [references/changelog-and-ci.md](./references/changelog-and-ci.md):
+   - Always use the standard Keep a Changelog 1.1.0 header (`All notable changes to <ModName> are documented in this file.`).
+   - **If `CHANGELOG.md` does not exist yet**, create it and walk back through `git` tags and commit history from the initial commit to now to generate complete versioned entries, then add the new `<to_mc>` port entry at the top.
+   - **If `CHANGELOG.md` already exists**, prepend a `## [<version>] - YYYY-MM-DD` section at the top documenting the `<to_mc>` port (dependency bumps, API migrations, Mixin/AW/AT updates, datagen/resource updates, fixes).
+   - Never overwrite a lowercase `changelog.md` store banner file used by `gradle/scripts/publishing.gradle`.
+2. **Verify CI & publishing alignment:**
+   - `.github/workflows/publish.yml` targets `[ "<to_mc>" ]` and `.github/workflows/test.yml` targets `[ "<to_mc>-dev" ]`.
+   - `gradle.properties` has an untagged `version` and `supported_minecraft_versions=<to_mc>`.
+3. `mc-mcp` `validate_hooks()` reports `0` errors and `resolve_knot_modules()` reports full Fabric/NeoForge parity.
+4. `./gradlew build --no-daemon` succeeds cleanly.
+5. `mc-test audit` (both loaders, server + client) and `mc-test run` (`gradle_dev` and `production`, if configured) pass with `0` failed cases and `0` unexpected Log4j2 errors.
+6. Check `git -C <repo> status --short` to ensure no stray test output directories (`mc-test-results/`) or temporary files were left untracked, and verify no lingering Minecraft JVMs (`pgrep -af mc.test.rpc.port`).
+7. Summarize all version bumps, CI/changelog updates, API/Mixin/AW/AT/resource changes made, and test results.

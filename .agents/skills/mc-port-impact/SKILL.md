@@ -15,9 +15,11 @@ Produce an exact, file-by-file migration plan before touching a single line of m
 
 ## Step 1: Confirm Target Profile & Sync Current Workspace
 
-1. Inspect `<repo>/gradle.properties` to identify:
-   - Current `minecraft_version` (`<from_mc>`) and `mod_id`
+1. Inspect `<repo>/gradle.properties`, `.github/workflows/*.yml`, and whether `<repo>/CHANGELOG.md` exists to identify:
+   - Current `minecraft_version` (`<from_mc>`), `version`, `supported_minecraft_versions`, and `mod_id`
    - Current loader and library versions (`fabric_loader_version`, `fabric_version`, `neoforge_version`, `knot`, `uilib`, `yamlconfig`, `arc`, etc.)
+   - Hardcoded `<from_mc>` branch triggers in `.github/workflows/` (e.g., `publish.yml` → `<from_mc>`, `test.yml` → `<from_mc>-dev`)
+   - Whether `CHANGELOG.md` already exists or needs to be created and backfilled from git history
 2. Verify the active `mc-mcp` profile targets `<to_mc>` (and that both `<from_mc>` and `<to_mc>` vanilla versions are indexed on the `mc-mcp` server).
    - If the mod depends on updated Maven libraries for `<to_mc>`, index and attach them first using `sync_maven_artifact`:
      ```json
@@ -70,7 +72,7 @@ Produce an exact, file-by-file migration plan before touching a single line of m
 ## Step 5: Emit Structured Migration Report
 
 Present a concise, actionable report grouped by severity:
-1. **Dependency & Build Bumps:** `gradle.properties`, loader/plugin versions, upstream mods required first.
+1. **Dependency, CI & Release Bumps:** `gradle.properties` (`version`, `supported_minecraft_versions`, loader/plugin/upstream mod versions), `.github/workflows/*.yml` branch updates (`<to_mc>` / `<to_mc>-dev`), and `CHANGELOG.md` status (update vs. full git-history backfill).
 2. **Broken Hooks (`validate_hooks`):** file, line, old target/descriptor, and verified `<to_mc>` replacement from `inspect_bytecode`.
 3. **Impacted Java Files (`diff_versions.profile_impacts`):** removed types, changed method/constructor descriptors, visibility regressions, and concrete replacement signatures from `get_source`.
 4. **Knot & Loader Metadata Issues (`resolve_knot_modules`):** missing Fabric/NeoForge bindings or config paths.
