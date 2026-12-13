@@ -1,5 +1,6 @@
 pub mod maven;
 pub mod minecraft;
+pub mod remote;
 pub mod workspace;
 
 use crate::db::{
@@ -64,6 +65,8 @@ pub struct WorkerPool {
     pub bus: JobEventBus,
     pub data_dir: PathBuf,
     pub vineflower_xmx: String,
+    pub vineflower_threads: Option<usize>,
+    pub local_workers: bool,
     pub job_semaphore: Arc<Semaphore>,
     pub vineflower_semaphore: Arc<Semaphore>,
     active_jobs: Arc<Mutex<HashMap<Uuid, ActiveJobEntry>>>,
@@ -88,10 +91,22 @@ impl WorkerPool {
             bus,
             data_dir,
             vineflower_xmx,
+            vineflower_threads: None,
+            local_workers: true,
             job_semaphore: Arc::new(Semaphore::new(max_concurrent_jobs.max(1))),
             vineflower_semaphore: Arc::new(Semaphore::new(1)),
             active_jobs: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn with_local_workers(mut self, enabled: bool) -> Self {
+        self.local_workers = enabled;
+        self
+    }
+
+    pub fn with_vineflower_threads(mut self, threads: Option<usize>) -> Self {
+        self.vineflower_threads = threads;
+        self
     }
 
     /// Auto-resumes interrupted `queued`/`running` jobs after a server/container restart,
@@ -156,11 +171,18 @@ impl WorkerPool {
                         .unwrap_or(false);
 
                     if let Some(version) = version.filter(|v| !v.trim().is_empty()) {
+                        let msg = if self.local_workers {
+                            format!("Resuming Minecraft {version} indexing after server restart")
+                        } else {
+                            format!(
+                                "Queued Minecraft {version} indexing (waiting for remote worker)"
+                            )
+                        };
                         let _ = jobs::requeue_job_for_resume(
                             &self.pool,
                             &self.bus,
                             item.job.id,
-                            &format!("Resuming Minecraft {version} indexing after server restart"),
+                            &msg,
                         )
                         .await?;
                         resuming_source_keys.push((
@@ -168,7 +190,9 @@ impl WorkerPool {
                             "minecraft".to_string(),
                             version.clone(),
                         ));
-                        self.spawn_minecraft_task(item.job.id, version, force);
+                        if self.local_workers {
+                            self.spawn_minecraft_task(item.job.id, version, force);
+                        }
                         resumed += 1;
                     } else {
                         let _ = jobs::update_job_progress(
@@ -189,14 +213,22 @@ impl WorkerPool {
                                 && !req.group_id.trim().is_empty()
                                 && !req.artifact_id.trim().is_empty() =>
                         {
+                            let msg = if self.local_workers {
+                                format!(
+                                    "Resuming Maven indexing for {} after server restart",
+                                    item.job.target_label
+                                )
+                            } else {
+                                format!(
+                                    "Queued Maven indexing for {} (waiting for remote worker)",
+                                    item.job.target_label
+                                )
+                            };
                             let _ = jobs::requeue_job_for_resume(
                                 &self.pool,
                                 &self.bus,
                                 item.job.id,
-                                &format!(
-                                    "Resuming Maven indexing for {} after server restart",
-                                    item.job.target_label
-                                ),
+                                &msg,
                             )
                             .await?;
                             if let Some(ref ver) = req.version {
@@ -206,7 +238,9 @@ impl WorkerPool {
                                     ver.trim().to_string(),
                                 ));
                             }
-                            self.spawn_maven_task(item.job.id, req);
+                            if self.local_workers {
+                                self.spawn_maven_task(item.job.id, req);
+                            }
                             resumed += 1;
                         }
                         _ => {
@@ -276,17 +310,24 @@ impl WorkerPool {
             "version": version,
             "force": force,
         });
+        let queued_msg = if self.local_workers {
+            format!("Queued Minecraft {version} indexing")
+        } else {
+            format!("Queued Minecraft {version} indexing (waiting for remote worker)")
+        };
         let job = jobs::create_job_with_payload(
             &self.pool,
             &self.bus,
             "index_minecraft",
             &label,
-            &format!("Queued Minecraft {version} indexing"),
+            &queued_msg,
             &payload,
         )
         .await?;
 
-        self.spawn_minecraft_task(job.id, version, force);
+        if self.local_workers {
+            self.spawn_minecraft_task(job.id, version, force);
+        }
         Ok(job)
     }
 
@@ -297,17 +338,24 @@ impl WorkerPool {
         let ver_display = req.version.as_deref().unwrap_or("latest");
         let label = format!("{}:{}:{}", req.group_id, req.artifact_id, ver_display);
         let payload = serde_json::to_value(&req)?;
+        let queued_msg = if self.local_workers {
+            format!("Queued Maven indexing for {label}")
+        } else {
+            format!("Queued Maven indexing for {label} (waiting for remote worker)")
+        };
         let job = jobs::create_job_with_payload(
             &self.pool,
             &self.bus,
             "index_maven",
             &label,
-            &format!("Queued Maven indexing for {label}"),
+            &queued_msg,
             &payload,
         )
         .await?;
 
-        self.spawn_maven_task(job.id, req);
+        if self.local_workers {
+            self.spawn_maven_task(job.id, req);
+        }
         Ok(job)
     }
 

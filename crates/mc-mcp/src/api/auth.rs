@@ -37,6 +37,7 @@ pub async fn get_auth_config(State(state): State<AppState>) -> Json<serde_json::
         "oidc_enabled": oidc_enabled,
         "oidc_provider_name": oidc_provider_name,
         "token_login_enabled": true,
+        "local_workers": state.worker.local_workers,
     }))
 }
 

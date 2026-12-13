@@ -277,6 +277,7 @@ export interface AuthConfig {
   oidc_enabled: boolean;
   oidc_provider_name: string | null;
   token_login_enabled: boolean;
+  local_workers?: boolean;
 }
 
 export interface AuthUser {

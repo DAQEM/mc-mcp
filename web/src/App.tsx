@@ -77,6 +77,7 @@ export function App() {
   const currentUser = authMeQuery.data?.user ?? null;
   const oidcEnabled = Boolean(authConfigQuery.data?.oidc_enabled);
   const oidcProviderName = authConfigQuery.data?.oidc_provider_name ?? 'OIDC';
+  const localWorkersEnabled = authConfigQuery.data?.local_workers ?? true;
 
   const profilesQuery = useQuery({
     queryKey: ['profiles'],
@@ -393,7 +394,9 @@ export function App() {
         {tab === 'profiles' && (
           <ProfilesPage selectedSlug={selectedSlug} onSelectSlug={setSelectedSlug} />
         )}
-        {tab === 'minecraft' && <MinecraftPage jobs={jobs} />}
+        {tab === 'minecraft' && (
+          <MinecraftPage jobs={jobs} localWorkersEnabled={localWorkersEnabled} />
+        )}
         {tab === 'maven' && <MavenPage selectedProfileSlug={selectedSlug} jobs={jobs} />}
         {tab === 'explorer' && <ExplorerPage profileSlug={selectedSlug} />}
         {tab === 'validator' && <ValidatorPage profileSlug={selectedSlug} />}

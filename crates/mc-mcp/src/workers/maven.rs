@@ -80,7 +80,7 @@ struct ReposiliteVersionsResponse {
     versions: Vec<String>,
 }
 
-fn repo_root_url(repo: &RepositoryRecord) -> String {
+pub fn repo_root_url(repo: &RepositoryRecord) -> String {
     let base = repo.base_url.trim_end_matches('/');
     let path = repo.repository_path.trim_matches('/');
     if path.is_empty() {
@@ -531,7 +531,7 @@ async fn attach_to_profiles(pool: &PgPool, source_id: i32, profile_slugs: &[Stri
     Ok(())
 }
 
-async fn download_optional_file(
+pub async fn download_optional_file(
     http: &reqwest::Client,
     repo: &RepositoryRecord,
     url: &str,
@@ -555,13 +555,13 @@ async fn download_optional_file(
     Ok(true)
 }
 
-struct ArchiveExtraction {
-    symbols: Vec<ExtractedSymbol>,
-    hooks: Vec<ExtractedHook>,
-    resources: Vec<ExtractedResource>,
+pub struct ArchiveExtraction {
+    pub symbols: Vec<ExtractedSymbol>,
+    pub hooks: Vec<ExtractedHook>,
+    pub resources: Vec<ExtractedResource>,
 }
 
-fn extract_maven_archives(
+pub fn extract_maven_archives(
     artifact_id: &str,
     sources_jar: Option<&Path>,
     binary_jar: Option<&Path>,

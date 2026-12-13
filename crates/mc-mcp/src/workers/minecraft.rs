@@ -134,6 +134,139 @@ pub async fn ensure_vineflower_jar(http: &reqwest::Client, data_dir: &Path) -> R
     Ok(vf_path)
 }
 
+/// Download and SHA-1 verify `client.jar` for `version` into `{data_dir}/cache/minecraft/{version}/client.jar`.
+/// Returns `(client_jar_path, client_sha256)`.
+pub async fn ensure_minecraft_client_jar(
+    http: &reqwest::Client,
+    data_dir: &Path,
+    version: &str,
+) -> Result<(PathBuf, String)> {
+    let manifest = fetch_mojang_manifest(http, data_dir).await?;
+    let entry = manifest
+        .versions
+        .iter()
+        .find(|v| v.id == version)
+        .ok_or_else(|| anyhow!("Minecraft version '{version}' not found in Mojang manifest"))?;
+
+    let meta_resp = http
+        .get(&entry.url)
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch version metadata {}", entry.url))?;
+    if !meta_resp.status().is_success() {
+        bail!("version metadata returned HTTP {}", meta_resp.status());
+    }
+    let meta: VersionMetaJson = meta_resp.json().await?;
+
+    let ver_dir = data_dir.join("cache").join("minecraft").join(version);
+    tokio::fs::create_dir_all(&ver_dir).await?;
+    let client_jar_path = ver_dir.join("client.jar");
+
+    let need_download = if client_jar_path.is_file() {
+        let bytes = tokio::fs::read(&client_jar_path).await?;
+        let sha1 = hex::encode(Sha1::digest(&bytes));
+        sha1 != meta.downloads.client.sha1
+    } else {
+        true
+    };
+
+    if need_download {
+        let resp = http
+            .get(&meta.downloads.client.url)
+            .send()
+            .await
+            .context("failed to download client.jar")?;
+        if !resp.status().is_success() {
+            bail!("client.jar download returned HTTP {}", resp.status());
+        }
+        let bytes = resp.bytes().await?;
+        let actual_sha1 = hex::encode(Sha1::digest(&bytes));
+        if actual_sha1 != meta.downloads.client.sha1 {
+            bail!(
+                "client.jar SHA-1 mismatch: expected {}, got {}",
+                meta.downloads.client.sha1,
+                actual_sha1
+            );
+        }
+        let tmp = client_jar_path.with_extension("jar.part");
+        tokio::fs::write(&tmp, &bytes).await?;
+        tokio::fs::rename(&tmp, &client_jar_path).await?;
+    }
+
+    let client_bytes = tokio::fs::read(&client_jar_path).await?;
+    let client_sha256 = hex::encode(Sha256::digest(&client_bytes));
+    Ok((client_jar_path, client_sha256))
+}
+
+/// Decompile `client_jar_path` into `sources_jar_path` using Vineflower (via an atomic `.part.jar`
+/// file) with immediate subprocess termination on cancellation.
+pub async fn run_vineflower_decompile(
+    vf_jar: &Path,
+    client_jar_path: &Path,
+    sources_jar_path: &Path,
+    vineflower_xmx: &str,
+    vineflower_threads: Option<usize>,
+    cancel: &JobCancelToken,
+) -> Result<()> {
+    let cpus = vineflower_threads
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+        })
+        .max(1)
+        .to_string();
+
+    let tmp_sources_jar = sources_jar_path.with_file_name("client-sources.part.jar");
+    if tmp_sources_jar.exists() {
+        let _ = tokio::fs::remove_file(&tmp_sources_jar).await;
+    }
+
+    let child = Command::new("java")
+        .arg(format!("-Xmx{vineflower_xmx}"))
+        .arg("-jar")
+        .arg(vf_jar)
+        .arg("-dgs=1")
+        .arg("-rsy=1")
+        .arg("-ind=    ")
+        .arg(format!("-thr={cpus}"))
+        .arg(client_jar_path)
+        .arg(&tmp_sources_jar)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to invoke Java 25 JRE for Vineflower decompilation")?;
+
+    let output = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = tokio::fs::remove_file(&tmp_sources_jar).await;
+            bail!("Stopped by user");
+        }
+        res = child.wait_with_output() => {
+            res.context("failed while waiting for Vineflower Java process")?
+        }
+    };
+
+    if !output.status.success() {
+        let _ = tokio::fs::remove_file(&tmp_sources_jar).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "Vineflower exited with {}: {} {}",
+            output.status,
+            stderr.chars().take(1000).collect::<String>(),
+            stdout.chars().take(500).collect::<String>()
+        );
+    }
+
+    tokio::fs::rename(&tmp_sources_jar, sources_jar_path)
+        .await
+        .context("failed to finalize decompiled client-sources.jar")?;
+    Ok(())
+}
+
 /// Removes temporary partial download/decompile files left behind by a cancelled or interrupted run.
 pub async fn cleanup_partial_files(data_dir: &Path, version: &str) -> Result<()> {
     let ver_dir = data_dir.join("cache").join("minecraft").join(version);
@@ -387,62 +520,15 @@ async fn run_minecraft_index_inner(
         )
         .await?;
 
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .to_string();
-
-        // Decompile into a temporary `.jar` file (Vineflower requires a .jar/.zip extension
-        // to write a JAR archive) and atomically rename on success so kills/restarts never
-        // leave a corrupt `client-sources.jar`.
-        let tmp_sources_jar = ver_dir.join("client-sources.part.jar");
-        if tmp_sources_jar.exists() {
-            let _ = tokio::fs::remove_file(&tmp_sources_jar).await;
-        }
-
-        let child = Command::new("java")
-            .arg(format!("-Xmx{}", worker.vineflower_xmx))
-            .arg("-jar")
-            .arg(&vf_jar)
-            .arg("-dgs=1")
-            .arg("-rsy=1")
-            .arg("-ind=    ")
-            .arg(format!("-thr={cpus}"))
-            .arg(&client_jar_path)
-            .arg(&tmp_sources_jar)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("failed to invoke Java 25 JRE for Vineflower decompilation")?;
-
-        let output = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                // Dropping `child` triggers `kill_on_drop(true)` -> SIGKILL on the Java process.
-                let _ = tokio::fs::remove_file(&tmp_sources_jar).await;
-                bail!("Stopped by user");
-            }
-            res = child.wait_with_output() => {
-                res.context("failed while waiting for Vineflower Java process")?
-            }
-        };
-
-        if !output.status.success() {
-            let _ = tokio::fs::remove_file(&tmp_sources_jar).await;
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            bail!(
-                "Vineflower exited with {}: {} {}",
-                output.status,
-                stderr.chars().take(1000).collect::<String>(),
-                stdout.chars().take(500).collect::<String>()
-            );
-        }
-
-        tokio::fs::rename(&tmp_sources_jar, &sources_jar_path)
-            .await
-            .context("failed to finalize decompiled client-sources.jar")?;
+        run_vineflower_decompile(
+            &vf_jar,
+            &client_jar_path,
+            &sources_jar_path,
+            &worker.vineflower_xmx,
+            worker.vineflower_threads,
+            cancel,
+        )
+        .await?;
     }
 
     if cancel.is_cancelled() {
@@ -504,7 +590,7 @@ async fn run_minecraft_index_inner(
     Ok(ready)
 }
 
-fn extract_minecraft_bytecode_and_resources(
+pub fn extract_minecraft_bytecode_and_resources(
     client_jar: &Path,
     version: &str,
     cancel: &JobCancelToken,
@@ -577,7 +663,7 @@ fn extract_minecraft_bytecode_and_resources(
     Ok((symbols, resources))
 }
 
-fn extract_minecraft_ast(
+pub fn extract_minecraft_ast(
     sources_jar: &Path,
     cancel: &JobCancelToken,
 ) -> Result<Vec<ExtractedSymbol>> {

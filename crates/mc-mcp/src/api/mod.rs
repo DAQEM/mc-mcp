@@ -5,6 +5,7 @@ pub mod maven;
 pub mod minecraft;
 pub mod profiles;
 pub mod tokens;
+pub mod worker;
 pub mod workspace;
 
 use crate::auth::{self as auth_mw, AuthState};
@@ -12,6 +13,7 @@ use crate::db::jobs::JobEventBus;
 use crate::workers::WorkerPool;
 use axum::{
     Json, Router,
+    extract::DefaultBodyLimit,
     http::{HeaderValue, StatusCode, Uri, header},
     middleware,
     response::{IntoResponse, Response},
@@ -20,6 +22,7 @@ use axum::{
 use rust_embed::Embed;
 use sqlx::PgPool;
 use std::sync::Arc;
+use tower_http::limit::RequestBodyLimitLayer;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -159,6 +162,34 @@ pub fn build_api_router(state: AppState) -> Router {
             get(tokens::list_tokens).post(tokens::create_token),
         )
         .route("/tokens/{id}", delete(tokens::revoke_token))
+        // Remote Worker Coordination
+        .route("/worker/claim", post(worker::claim_job))
+        .route("/worker/jobs/{id}/heartbeat", post(worker::heartbeat_job))
+        .route("/worker/jobs/{id}/prepare", post(worker::prepare_source))
+        .route("/worker/jobs/{id}/complete", post(worker::complete_job))
+        .route("/worker/jobs/{id}/fail", post(worker::fail_job))
+        .route("/worker/jobs/{id}/release", post(worker::release_job))
+        .layer(RequestBodyLimitLayer::new(32 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            auth_state.clone(),
+            auth_mw::require_api_auth,
+        ));
+
+    // Remote worker batched ingest (up to 16 MB JSON batch)
+    let worker_ingest_routes = Router::new()
+        .route("/worker/jobs/{id}/ingest", post(worker::ingest_batch))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            auth_state.clone(),
+            auth_mw::require_api_auth,
+        ));
+
+    // Remote worker streaming JAR uploads (streamed straight to disk, up to 512 MB)
+    let worker_upload_routes = Router::new()
+        .route("/worker/jobs/{id}/artifact", put(worker::upload_artifact))
+        .layer(DefaultBodyLimit::disable())
+        .layer(RequestBodyLimitLayer::new(512 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             auth_state.clone(),
             auth_mw::require_api_auth,
@@ -174,6 +205,7 @@ pub fn build_api_router(state: AppState) -> Router {
             "/workspaces/{profile_slug}/sync",
             post(workspace::sync_workspace),
         )
+        .layer(RequestBodyLimitLayer::new(32 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             auth_state.clone(),
             auth_mw::require_sync_auth,
@@ -185,11 +217,14 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/auth/me", get(auth::get_me))
         .route("/auth/oidc/login", get(auth::oidc_login))
         .route("/auth/oidc/callback", get(auth::oidc_callback))
-        .route("/auth/logout", post(auth::logout));
+        .route("/auth/logout", post(auth::logout))
+        .layer(RequestBodyLimitLayer::new(1024 * 1024));
 
     Router::new()
         .merge(auth_routes)
         .merge(api_routes)
+        .merge(worker_ingest_routes)
+        .merge(worker_upload_routes)
         .merge(workspace_routes)
         .layer(middleware::from_fn_with_state(
             auth_state,

@@ -440,6 +440,38 @@ pub async fn replace_source_resources(
     Ok(())
 }
 
+/// Appends a batch of symbols, hooks, and resources for a source (used by remote workers).
+/// When `reset` is true, existing rows for `source_id` are cleared atomically first.
+pub async fn ingest_source_batch(
+    pool: &PgPool,
+    source_id: i32,
+    reset: bool,
+    symbols: &[ExtractedSymbol],
+    hooks: &[ExtractedHook],
+    resources: &[ExtractedResource],
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if reset {
+        sqlx::query("DELETE FROM symbols WHERE source_id = $1")
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM hooks WHERE source_id = $1")
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM resources WHERE source_id = $1")
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    insert_symbols_tx(&mut tx, source_id, symbols).await?;
+    insert_hooks_tx(&mut tx, source_id, hooks).await?;
+    insert_resources_tx(&mut tx, source_id, resources).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Merge AST-extracted symbols into bytecode-extracted symbols in memory before persisting
 /// (or used after Pass 2 decompilation so `jvm_descriptor` and `access_flags` from bytecode
 /// are preserved alongside `file_path`, `line_start`, `line_end`, `signature`, `annotations`, and `javadoc`).

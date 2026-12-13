@@ -45,6 +45,33 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         once: bool,
     },
+    /// Run a remote compute worker on your PC to decompile & index queued jobs for a VPS mc-mcp server.
+    Worker {
+        /// Remote mc-mcp server base URL (e.g. https://mc-mcp.example.com)
+        #[arg(long, env = "MC_MCP_SERVER")]
+        server: Option<String>,
+        /// Bearer token with api scope (or ADMIN_API_TOKEN)
+        #[arg(long, env = "MC_MCP_TOKEN")]
+        token: String,
+        /// Worker display name shown in server job progress messages
+        #[arg(long, env = "MC_MCP_WORKER_NAME")]
+        name: Option<String>,
+        /// Local cache directory for downloaded JARs and Vineflower
+        #[arg(long, env = "MC_MCP_WORKER_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        /// Max JVM heap passed to Vineflower decompiler (e.g. 6G, 8G)
+        #[arg(long, env = "VINEFLOWER_XMX", default_value = "6G")]
+        vineflower_xmx: String,
+        /// Optional Vineflower thread count (defaults to all CPU cores)
+        #[arg(long, env = "VINEFLOWER_THREADS")]
+        vineflower_threads: Option<usize>,
+        /// Poll interval in seconds when queue is idle
+        #[arg(long, default_value_t = 3)]
+        poll_interval: u64,
+        /// Process all currently queued jobs and exit when queue is empty
+        #[arg(long, default_value_t = false)]
+        once: bool,
+    },
 }
 
 #[tokio::main]
@@ -76,6 +103,30 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Commands::Worker {
+            server,
+            token,
+            name,
+            data_dir,
+            vineflower_xmx,
+            vineflower_threads,
+            poll_interval,
+            once,
+        } => {
+            mc_mcp::workers::remote::run_remote_worker(
+                mc_mcp::workers::remote::RemoteWorkerOptions {
+                    server,
+                    token,
+                    worker_name: name,
+                    data_dir,
+                    vineflower_xmx,
+                    vineflower_threads,
+                    poll_interval_secs: poll_interval,
+                    once,
+                },
+            )
+            .await
+        }
     }
 }
 
@@ -91,7 +142,15 @@ async fn run_serve() -> Result<()> {
         cfg.data_dir.clone(),
         cfg.vineflower_xmx.clone(),
         cfg.max_concurrent_jobs,
-    )?;
+    )?
+    .with_local_workers(cfg.local_workers)
+    .with_vineflower_threads(cfg.vineflower_threads);
+
+    if !cfg.local_workers {
+        tracing::info!(
+            "LOCAL_WORKERS=false: indexing jobs will stay queued for remote `mc-mcp worker` clients"
+        );
+    }
 
     if let Err(err) = worker.recover_interrupted_jobs().await {
         tracing::error!(error = %err, "failed to recover interrupted indexing jobs on startup");
@@ -132,6 +191,7 @@ async fn run_serve() -> Result<()> {
         cfg.allowed_hosts.clone(),
         cfg.allowed_origins.clone(),
     )
+    .layer(RequestBodyLimitLayer::new(32 * 1024 * 1024))
     .layer(middleware::from_fn_with_state(
         auth_state.clone(),
         auth::require_mcp_auth,
@@ -173,8 +233,7 @@ async fn run_serve() -> Result<()> {
         )
         .nest("/mcp", mcp_router)
         .nest("/api", api_router)
-        .fallback(api::serve_embedded_spa)
-        .layer(RequestBodyLimitLayer::new(32 * 1024 * 1024));
+        .fallback(api::serve_embedded_spa);
 
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
     tracing::info!(%addr, "mc-mcp server listening");

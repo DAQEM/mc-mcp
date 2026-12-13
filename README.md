@@ -27,3 +27,25 @@ OIDC_PROVIDER_NAME=Authentik
 ```
 
 `ADMIN_API_TOKEN` remains supported as an optional fallback or bootstrap token.
+
+## Remote Compute Worker (Offload Indexing to Your PC)
+
+If your VPS has limited RAM (e.g. 4 GB), you can disable local indexing on the VPS and run the heavy Vineflower decompilation and parsing on your PC:
+
+1. On your VPS (`.env` / `docker-compose.yml`), set:
+   ```env
+   LOCAL_WORKERS=false
+   ```
+   Clicking **Load** or **Re-index** in the Web UI will queue jobs without running Vineflower on the VPS.
+2. Create an API token with the `api` scope in **Settings → API & MCP Bearer Tokens** (or use `ADMIN_API_TOKEN`).
+3. On your PC (with Java 25 JRE installed), run:
+   ```bash
+   mc-mcp worker \
+     --server https://mc-mcp.example.com \
+     --token mcmcp_... \
+     --vineflower-xmx 8G
+   ```
+   Add `--once` to process all queued jobs and exit automatically.
+
+The worker polls the VPS for queued Minecraft/Maven jobs, runs Vineflower and bytecode/AST indexing locally, streams live progress back to the Web UI (respecting Stop/Kill buttons), and uploads the finished JARs and indexed symbols to the VPS.
+

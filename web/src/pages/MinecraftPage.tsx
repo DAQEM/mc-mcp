@@ -6,9 +6,10 @@ import { StatusBadge } from './ProfilesPage';
 
 interface MinecraftPageProps {
   jobs: JobRecord[];
+  localWorkersEnabled?: boolean;
 }
 
-export function MinecraftPage({ jobs }: MinecraftPageProps) {
+export function MinecraftPage({ jobs, localWorkersEnabled = true }: MinecraftPageProps) {
   const qc = useQueryClient();
   const [includeSnapshots, setIncludeSnapshots] = useState(false);
 
@@ -84,6 +85,17 @@ export function MinecraftPage({ jobs }: MinecraftPageProps) {
           Include snapshots / pre-releases
         </label>
       </div>
+
+      {!localWorkersEnabled && (
+        <div className="px-3 py-2.5 border border-sky-500/30 bg-sky-950/20 text-xs text-sky-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Remote worker mode (<code className="font-mono text-sky-300">LOCAL_WORKERS=false</code>): queued jobs wait for your PC worker.
+          </span>
+          <code className="font-mono text-[11px] px-2 py-0.5 bg-zinc-950 border border-zinc-800 text-zinc-200">
+            mc-mcp worker --server {window.location.origin} --token &lt;api-token&gt;
+          </code>
+        </div>
+      )}
 
       <div className="border border-zinc-800 overflow-x-auto">
         <table className="w-full text-xs">

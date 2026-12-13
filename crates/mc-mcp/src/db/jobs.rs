@@ -286,3 +286,77 @@ pub async fn get_job_with_payload(pool: &PgPool, id: Uuid) -> Result<Option<JobW
     .await?;
     Ok(row.map(Into::into))
 }
+
+/// Atomically claims the oldest queued job matching `job_types` for a remote worker.
+pub async fn claim_next_queued_job(
+    pool: &PgPool,
+    bus: &JobEventBus,
+    worker_id: &str,
+    job_types: &[String],
+) -> Result<Option<JobWithPayload>> {
+    if job_types.is_empty() {
+        return Ok(None);
+    }
+    let msg = format!("Claimed by remote worker '{worker_id}'");
+    let row = sqlx::query_as::<_, JobPayloadRow>(
+        r#"
+        WITH next_job AS (
+            SELECT id
+            FROM jobs
+            WHERE status = 'queued'
+              AND job_type = ANY($1)
+            ORDER BY created_at ASC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE jobs j
+        SET status = 'running',
+            progress_pct = GREATEST(j.progress_pct, 2),
+            message = $2,
+            started_at = COALESCE(j.started_at, NOW()),
+            finished_at = NULL
+        FROM next_job
+        WHERE j.id = next_job.id
+        RETURNING j.id, j.job_type, j.target_label, j.status, j.progress_pct, j.message, j.payload, j.created_at, j.started_at, j.finished_at
+        "#,
+    )
+    .bind(job_types)
+    .bind(&msg)
+    .fetch_optional(pool)
+    .await?;
+
+    let claimed = row.map(JobWithPayload::from);
+    if let Some(ref item) = claimed {
+        bus.publish(item.job.clone());
+    }
+    Ok(claimed)
+}
+
+/// Releases a running job back to `queued` (e.g. when a remote worker shuts down gracefully).
+pub async fn release_job_to_queue(
+    pool: &PgPool,
+    bus: &JobEventBus,
+    id: Uuid,
+    message: &str,
+) -> Result<Option<JobRecord>> {
+    let row = sqlx::query_as::<_, JobRow>(
+        r#"
+        UPDATE jobs
+        SET status = 'queued',
+            progress_pct = 0,
+            message = $2,
+            finished_at = NULL
+        WHERE id = $1 AND status = 'running'
+        RETURNING id, job_type, target_label, status, progress_pct, message, created_at, started_at, finished_at
+        "#,
+    )
+    .bind(id)
+    .bind(message)
+    .fetch_optional(pool)
+    .await?;
+    let rec: Option<JobRecord> = row.map(Into::into);
+    if let Some(ref r) = rec {
+        bus.publish(r.clone());
+    }
+    Ok(rec)
+}

@@ -26,7 +26,9 @@ pub struct ServeConfig {
     pub allowed_hosts: Vec<String>,
     pub allowed_origins: Vec<String>,
     pub vineflower_xmx: String,
+    pub vineflower_threads: Option<usize>,
     pub max_concurrent_jobs: usize,
+    pub local_workers: bool,
 }
 
 impl ServeConfig {
@@ -62,11 +64,15 @@ impl ServeConfig {
         let allowed_origins = parse_csv_env("ALLOWED_ORIGINS", "");
         let vineflower_xmx =
             std::env::var("VINEFLOWER_XMX").unwrap_or_else(|_| "4G".to_string());
+        let vineflower_threads = non_empty_env("VINEFLOWER_THREADS")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1);
         let max_concurrent_jobs = std::env::var("MAX_CONCURRENT_JOBS")
             .unwrap_or_else(|_| "2".to_string())
             .parse::<usize>()
             .unwrap_or(2)
             .max(1);
+        let local_workers = parse_opt_bool_env("LOCAL_WORKERS").unwrap_or(true);
 
         Ok(Self {
             database_url,
@@ -81,7 +87,9 @@ impl ServeConfig {
             allowed_hosts,
             allowed_origins,
             vineflower_xmx,
+            vineflower_threads,
             max_concurrent_jobs,
+            local_workers,
         })
     }
 }
